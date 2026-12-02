@@ -15,7 +15,6 @@ pub(crate) struct AiQuery<'a> {
     pub start: Option<i32>,
     pub end: Option<i32>,
     pub repository: Option<&'a str>,
-    pub target_branch: Option<&'a str>,
     pub identity_key: Option<String>,
     pub provider: String,
     pub model: String,
@@ -113,22 +112,22 @@ impl View<'_> {
         let data = self.data;
         let snapshot = &data.snapshot;
         let repo_filter = query.repository.map(|id| data.repo_index(id).unwrap_or(NONE));
-        let branch_filter = query.target_branch.map(|b| data.branch_filter(b));
         let commit_in_scope = |index: usize| {
             let commit = &snapshot.commits[index];
             repo_filter.is_none_or(|r| r == commit.repo)
-                && branch_filter.is_none_or(|b| data.commit_branches[index].contains(&b))
                 && in_range(day_of(commit.committed_at), query.start, query.end)
         };
         let pr_in_scope = |index: u32| {
             let pr = &snapshot.pull_requests[index as usize];
-            repo_filter.is_none_or(|r| r == pr.repo)
-                && branch_filter.is_none_or(|b| pr.branch == b)
-                && in_range(day_of(pr.created_at), query.start, query.end)
+            repo_filter.is_none_or(|r| r == pr.repo) && in_range(day_of(pr.created_at), query.start, query.end)
         };
 
         let mut activity: Ordered<String, Identity> = Ordered::new();
-        let ensure = |activity: &mut Ordered<String, Identity>, identity: u32, contributor: u32| -> String {
+        let ensure = |activity: &mut Ordered<String, Identity>,
+                      identity: u32,
+                      contributor: u32,
+                      record_version: bool|
+         -> String {
             let model = &snapshot.ai_identities[identity as usize];
             let key = if model.key.is_empty() {
                 format!("id:{}", data.person(contributor).map_or("", |p| p.id.as_str()))
@@ -136,7 +135,14 @@ impl View<'_> {
                 model.key.clone()
             };
             let entry = activity.entry(key.clone());
-            entry.describe(model);
+            if entry.name.is_empty() && entry.provider.is_empty() {
+                entry.name = model.name.clone();
+                entry.provider = model.provider.clone();
+                entry.model = model.model.clone();
+            }
+            if record_version && !model.version.is_empty() {
+                entry.versions.insert(model.version.clone());
+            }
             if contributor != NONE {
                 entry.ids.insert(contributor);
                 let login = data.login(contributor);
@@ -152,14 +158,15 @@ impl View<'_> {
         for (index, commit) in snapshot.commits.iter().enumerate() {
             let Some(ai) = &commit.ai else { continue };
             let commit_index = index as u32;
-            for (_, identity, contributor) in ai.attributions(commit.author) {
-                ensure(&mut activity, identity, contributor);
-            }
+            let in_scope = commit_in_scope(index);
             let mut identity_keys = BTreeSet::new();
             let mut identity_categories: HashMap<String, BTreeSet<AiRole>> = HashMap::new();
-            if commit_in_scope(index) {
-                for (role, identity, contributor) in ai.attributions(commit.author) {
-                    let key = ensure(&mut activity, identity, contributor);
+            for (role, identity, contributor) in ai.attributions(commit.author) {
+                if identity == NONE {
+                    continue;
+                }
+                let key = ensure(&mut activity, identity, contributor, in_scope);
+                if in_scope {
                     let entry = activity.entry(key.clone());
                     entry.commits.insert(commit_index);
                     entry.categories[role.index()].insert(commit_index);
@@ -183,27 +190,26 @@ impl View<'_> {
             totals.commits_with_ai.insert(commit_index);
             commit_rows.push(CommitRow { index: commit_index, roles, identity_keys, identity_categories });
         }
-        let commit_keys: HashMap<u32, &CommitRow> = commit_rows.iter().map(|r| (r.index, r)).collect();
 
         // PR flags from the AI attribution of their commits.
         let mut pr_flags: HashMap<u32, BTreeSet<&'static str>> = HashMap::new();
         let mut pr_identities: HashMap<u32, BTreeSet<String>> = HashMap::new();
         let mut pr_categories: HashMap<u32, HashMap<String, BTreeSet<AiRole>>> = HashMap::new();
         for &(pr, commit) in &snapshot.pr_commits {
-            if let Some(ai) = &snapshot.commits[commit as usize].ai {
-                pr_flags.entry(pr).or_default().extend(ai.roles().map(commit_flag));
-            }
+            let commit_rec = &snapshot.commits[commit as usize];
+            let Some(ai) = &commit_rec.ai else { continue };
+            pr_flags.entry(pr).or_default().extend(ai.roles().map(commit_flag));
             if !pr_in_scope(pr) {
                 continue;
             }
-            if let Some(row) = commit_keys.get(&commit) {
-                for key in &row.identity_keys {
-                    activity.entry(key.clone()).pull_requests.insert(pr);
-                    pr_identities.entry(pr).or_default().insert(key.clone());
-                    if let Some(values) = row.identity_categories.get(key) {
-                        pr_categories.entry(pr).or_default().entry(key.clone()).or_default().extend(values);
-                    }
+            for (role, identity, contributor) in ai.attributions(commit_rec.author) {
+                if identity == NONE {
+                    continue;
                 }
+                let key = ensure(&mut activity, identity, contributor, true);
+                activity.entry(key.clone()).pull_requests.insert(pr);
+                pr_identities.entry(pr).or_default().insert(key.clone());
+                pr_categories.entry(pr).or_default().entry(key).or_default().insert(role);
             }
         }
         let mut pr_rows: Vec<PrRow> = Vec::new();
@@ -213,7 +219,7 @@ impl View<'_> {
             if data.is_ai(pr.author) {
                 flags.insert("ai_author");
                 if pr_in_scope(index) && pr.author_ai_identity != NONE {
-                    let key = ensure(&mut activity, pr.author_ai_identity, pr.author);
+                    let key = ensure(&mut activity, pr.author_ai_identity, pr.author, true);
                     activity.entry(key.clone()).pull_requests.insert(index);
                     pr_identities.entry(index).or_default().insert(key.clone());
                     pr_categories.entry(index).or_default().entry(key).or_default().insert(AiRole::Author);
@@ -333,11 +339,7 @@ impl View<'_> {
                 _ => continue,
             };
             let date_ok = in_range(Some(row.date), query.start, query.end);
-            let branch_ok = match branch_filter {
-                Some(b) => row.branch == b,
-                None => row.branch == 0,
-            };
-            if !date_ok || !branch_ok || repo_filter.is_some_and(|r| r != row.repo) {
+            if !date_ok || row.branch != 0 || repo_filter.is_some_and(|r| r != row.repo) {
                 continue;
             }
             let id = data.key_path(row.key);
@@ -397,7 +399,7 @@ impl View<'_> {
             })
             .map(|(key, i)| identity_value(key, i))
             .collect();
-        top_ais.sort_by_cached_key(|v| std::cmp::Reverse((score(v), fold(v["name"].as_str().unwrap_or_default()))));
+        top_ais.sort_by_cached_key(|v| (std::cmp::Reverse(score(v)), fold(v["name"].as_str().unwrap_or_default())));
 
         let mut providers: Ordered<String, Identity> = Ordered::new();
         for (_, identity) in &activity.entries {
@@ -424,7 +426,7 @@ impl View<'_> {
             })
             .collect();
         top_ai_providers
-            .sort_by_cached_key(|v| std::cmp::Reverse((score(v), fold(v["provider"].as_str().unwrap_or_default()))));
+            .sort_by_cached_key(|v| (std::cmp::Reverse(score(v)), fold(v["provider"].as_str().unwrap_or_default())));
 
         let ai_names = |names: &[crate::snapshot::AiName], selected: Option<&HashSet<String>>| -> Vec<Value> {
             names
@@ -437,8 +439,9 @@ impl View<'_> {
             let commit = &snapshot.commits[row.index as usize];
             let ai = commit.ai.as_deref();
             let mut value = data.commit_view(row.index);
+            let git_name = if commit.author_name.is_empty() { "Unknown" } else { &commit.author_name };
             value["subject"] = json!(commit.subject);
-            value["author"] = json!(data.name_or(commit.author, "Unknown"));
+            value["author"] = json!(data.name_or(commit.author, git_name));
             value["categories"] = json!(categories);
             value["ai_coauthors"] = json!(ai.map(|a| ai_names(&a.coauthors, selected)).unwrap_or_default());
             value["ai_assistants"] = json!(ai.map(|a| ai_names(&a.assistants, selected)).unwrap_or_default());
@@ -456,7 +459,7 @@ impl View<'_> {
             let requested = activity.get(&identity_key.to_string());
             let provider_profile = identity_key.starts_with("provider:") || !query.provider.is_empty();
             let requested_provider = if let Some(provider) = identity_key.strip_prefix("provider:") {
-                provider.to_string()
+                normalized_ai_name(provider)
             } else if provider_profile {
                 let provider = if query.provider.is_empty() {
                     requested.map(|i| i.provider.as_str()).unwrap_or_default()
@@ -571,7 +574,13 @@ impl View<'_> {
             let mut models: Vec<Value> = activity
                 .entries
                 .iter()
-                .filter(|(k, _)| selected.contains(k))
+                .filter(|(k, i)| {
+                    selected.contains(k)
+                        && (!i.commits.is_empty()
+                            || !i.pull_requests.is_empty()
+                            || i.shared_additions != 0
+                            || i.shared_deletions != 0)
+                })
                 .map(|(k, i)| {
                     let mut value = identity_value(k, i);
                     if let Some(object) = value.as_object_mut() {

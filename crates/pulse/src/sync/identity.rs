@@ -77,7 +77,15 @@ pub fn corporate_domain(email: &str) -> String {
     let placeholder = ["example.com", "example.org", "example.net"].contains(&domain.as_str())
         || [".test", ".invalid", ".example"].iter().any(|suffix| domain.ends_with(suffix))
         || domain.split('.').any(|label| label == "alumni" || label == "alum");
-    if local.is_empty() || free || noreply || placeholder || !domain.contains('.') {
+    let valid_domain = domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        && domain.rsplit('.').next().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
+    if local.is_empty() || free || noreply || placeholder || !valid_domain {
         return String::new();
     }
     domain
@@ -186,9 +194,16 @@ pub fn merge_contributor(old: Option<&Contributor>, update: Contributor) -> Cont
         row.profile_url = update.profile_url;
     }
     if !update.identity_kind.is_empty() && update.identity_kind != "UNKNOWN" {
-        row.identity_kind = update.identity_kind;
-        row.identity_kind_source = update.identity_kind_source;
-        row.is_bot = update.is_bot || row.identity_kind == "BOT";
+        let protected =
+            matches!(row.identity_kind_source.as_str(), "CATALOG_RULE" | "BOT_NAME_HEURISTIC" | "BOT_EMAIL_HEURISTIC");
+        let allow_override = !protected
+            || update.identity_kind_source == "CATALOG_RULE"
+            || (row.identity_kind_source != "CATALOG_RULE" && update.identity_kind == "BOT");
+        if allow_override {
+            row.identity_kind = update.identity_kind;
+            row.identity_kind_source = update.identity_kind_source;
+            row.is_bot = update.is_bot || row.identity_kind == "BOT";
+        }
     }
     if row.provider.is_empty() {
         row.provider = update.provider;
@@ -318,6 +333,21 @@ mod tests {
         assert_eq!(renamed.login, "ada2");
         assert_eq!(renamed.display_name, "Ada L.");
         assert_eq!(renamed.profile_company, "Analytical Engines");
+
+        // Heuristic bot classification is not reverted by a later GitHub User payload.
+        let mut bot = row("helper-bot", "helper-bot", "");
+        bot.identity_kind = "BOT".into();
+        bot.identity_kind_source = "BOT_NAME_HEURISTIC".into();
+        bot.is_bot = true;
+        let synced = merge_contributor(Some(&bot), row("helper-bot", "Helper Bot", ""));
+        assert_eq!(synced.identity_kind, "BOT");
+        assert_eq!(synced.identity_kind_source, "BOT_NAME_HEURISTIC");
+        assert!(synced.is_bot);
+
+        // Malformed email domains are rejected.
+        assert_eq!(corporate_domain("a@1.2"), "");
+        assert_eq!(corporate_domain("a@foo: bar.com"), "");
+        assert_eq!(corporate_domain("a@-bad.com"), "");
     }
 
     #[test]

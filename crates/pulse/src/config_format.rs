@@ -31,6 +31,49 @@ fn sort_list<K: Ord>(text: &str, list_key: &str, sort_key: impl Fn(&[&str]) -> K
     text
 }
 
+/// Unquote a single-line YAML scalar, stripping any trailing inline `# comment`.
+pub(crate) fn unquote_yaml(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if c == '"' {
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    let plain = match s.find(" #") {
+        Some(pos) => &s[..pos],
+        None => s.strip_prefix('#').map_or(s, |_| ""),
+    };
+    plain.trim().to_string()
+}
+
 /// The value of `key` in an entry (`- key: value` or `  key: value`), unquoted.
 fn field(block: &[&str], key: &str) -> String {
     block
@@ -39,7 +82,7 @@ fn field(block: &[&str], key: &str) -> String {
             let line = line.strip_prefix("- ").or_else(|| line.strip_prefix("  "))?;
             line.strip_prefix(&format!("{key}:"))
         })
-        .map(|value| value.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
+        .map(unquote_yaml)
         .unwrap_or_default()
 }
 
@@ -64,7 +107,7 @@ fn period_field(block: &[&str], key: &str) -> String {
             let line = line.strip_prefix("  - ").or_else(|| line.strip_prefix("    "))?;
             line.strip_prefix(&format!("{key}:"))
         })
-        .map(|value| value.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
+        .map(unquote_yaml)
         .unwrap_or_default()
 }
 
@@ -80,14 +123,19 @@ fn sort_periods(text: &str) -> String {
             continue;
         }
         let mut periods: Vec<Vec<&str>> = Vec::new();
+        let mut pending_comments: Vec<&str> = Vec::new();
         while index < lines.len() {
             let line = lines[index];
             if line.starts_with("  - ") {
-                periods.push(vec![line]);
+                let mut entry = std::mem::take(&mut pending_comments);
+                entry.push(line);
+                periods.push(entry);
             } else if line.starts_with("    ")
                 && let Some(period) = periods.last_mut()
             {
                 period.push(line);
+            } else if line.starts_with("  #") {
+                pending_comments.push(line);
             } else {
                 break;
             }
@@ -95,6 +143,7 @@ fn sort_periods(text: &str) -> String {
         }
         periods.sort_by_cached_key(|period| (period_field(period, "from"), period_field(period, "until")));
         out.extend(periods.into_iter().flatten());
+        out.extend(pending_comments);
     }
     let mut text = out.join("\n");
     text.push('\n');

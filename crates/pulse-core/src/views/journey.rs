@@ -194,6 +194,7 @@ impl View<'_> {
         let mut months: BTreeMap<i32, Totals> = BTreeMap::new();
         let mut active_days: BTreeSet<i32> = BTreeSet::new();
         let mut repo_first: HashMap<u32, i32> = HashMap::new();
+        let mut commit_repo_first: HashMap<u32, i32> = HashMap::new();
         let mut commits_by_repo: HashMap<u32, i64> = HashMap::new();
         for row in &rows {
             totals.add(row.kind, row.value);
@@ -209,6 +210,7 @@ impl View<'_> {
                 repo_first.entry(row.repo).and_modify(|d| *d = (*d).min(row.date)).or_insert(row.date);
             }
             if row.kind == MetricKind::Commits {
+                commit_repo_first.entry(row.repo).and_modify(|d| *d = (*d).min(row.date)).or_insert(row.date);
                 *commits_by_repo.entry(row.repo).or_default() += row.value;
             }
         }
@@ -218,15 +220,21 @@ impl View<'_> {
         let mut events: Vec<Event> = Vec::new();
         let mut achievements: Vec<Achievement> = Vec::new();
 
-        // Pull requests, by creation and by merge.
+        // Pull requests, by creation and by merge. Bots are excluded from metrics, so
+        // skip their PRs and commits here too to keep totals and milestones consistent.
+        let is_bot = data.is_bot(key);
         let pr_detail = |pr: &Pr| format!("#{} {} · {}", pr.number, pr.title, data.repo(pr.repo).full_name());
-        let mut prs: Vec<(i32, u32)> = snapshot
-            .pull_requests
-            .iter()
-            .enumerate()
-            .filter(|(_, pr)| pr.author == key)
-            .filter_map(|(i, pr)| day_of(pr.created_at).filter(|&d| d <= today).map(|d| (d, i as u32)))
-            .collect();
+        let mut prs: Vec<(i32, u32)> = if is_bot {
+            Vec::new()
+        } else {
+            snapshot
+                .pull_requests
+                .iter()
+                .enumerate()
+                .filter(|(_, pr)| pr.author == key)
+                .filter_map(|(i, pr)| day_of(pr.created_at).filter(|&d| d <= today).map(|d| (d, i as u32)))
+                .collect()
+        };
         prs.sort_unstable();
         if let Some(&(day, index)) = prs.first() {
             let pr = &snapshot.pull_requests[index as usize];
@@ -234,13 +242,17 @@ impl View<'_> {
                 Event::new(day, 1, "first", "First pull request opened").detail(pr_detail(pr)).url(data.pr_url(pr)),
             );
         }
-        let mut merged: Vec<(i32, u32)> = snapshot
-            .pull_requests
-            .iter()
-            .enumerate()
-            .filter(|(_, pr)| pr.author == key)
-            .filter_map(|(i, pr)| day_of(pr.merged_at).filter(|&d| d <= today).map(|d| (d, i as u32)))
-            .collect();
+        let mut merged: Vec<(i32, u32)> = if is_bot {
+            Vec::new()
+        } else {
+            snapshot
+                .pull_requests
+                .iter()
+                .enumerate()
+                .filter(|(_, pr)| pr.author == key)
+                .filter_map(|(i, pr)| day_of(pr.merged_at).filter(|&d| d <= today).map(|d| (d, i as u32)))
+                .collect()
+        };
         merged.sort_unstable();
         for (count, &(day, index)) in merged.iter().enumerate() {
             let count = count as i64 + 1;
@@ -310,13 +322,17 @@ impl View<'_> {
         }
 
         // Commits on target branches.
-        let mut commits: Vec<(i32, u32)> = snapshot
-            .commits
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.author == key)
-            .filter_map(|(i, c)| day_of(c.committed_at).filter(|&d| d <= today).map(|d| (d, i as u32)))
-            .collect();
+        let mut commits: Vec<(i32, u32)> = if is_bot {
+            Vec::new()
+        } else {
+            snapshot
+                .commits
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.author == key)
+                .filter_map(|(i, c)| day_of(c.committed_at).filter(|&d| d <= today).map(|d| (d, i as u32)))
+                .collect()
+        };
         commits.sort_unstable();
         for (count, &(day, index)) in commits.iter().enumerate() {
             let count = count as i64 + 1;
@@ -427,13 +443,12 @@ impl View<'_> {
         }
 
         // Languages: those with a meaningful share of a repository this person committed to,
-        // in the order the repositories were reached.
+        // in the order their first commits reached each repository.
+        let mut commit_repos: Vec<(i32, u32)> = commit_repo_first.iter().map(|(&repo, &day)| (day, repo)).collect();
+        commit_repos.sort_unstable();
         let mut languages: BTreeSet<&str> = BTreeSet::new();
         let mut polyglot_day = None;
-        for &(day, repo) in &repos {
-            if !commits_by_repo.contains_key(&repo) {
-                continue;
-            }
+        for &(day, repo) in &commit_repos {
             let repo_languages = &data.repo(repo).languages;
             let total: u64 = repo_languages.iter().map(|l| l.bytes).sum();
             for language in repo_languages {

@@ -408,7 +408,11 @@ fn sync_repository(state: &mut State, github: &mut GitHub, ctx: &RepoContext<'_>
         _ if !spec.provider_id.is_empty() => format!("{}:{}", spec.host, spec.provider_id),
         _ => format!("{}:{}", spec.host, github.repository_node_id(&spec.owner, &spec.name)?),
     };
-    let branch_changed = existing.as_ref().is_some_and(|row| row.target_branches != spec.target_branches);
+    fn branch_names(branches: &[pulse_core::state::TargetBranch]) -> BTreeSet<&str> {
+        branches.iter().map(|b| b.name.as_str()).collect()
+    }
+    let branch_changed =
+        existing.as_ref().is_some_and(|row| branch_names(&row.target_branches) != branch_names(&spec.target_branches));
     if ctx.reseed {
         eprintln!("  reseed: discarding saved pull requests, reviews, commits, links, and cursors");
         state.pull_requests.retain(|r| r.repository_id != repository_id);
@@ -530,7 +534,11 @@ fn sync_repository(state: &mut State, github: &mut GitHub, ctx: &RepoContext<'_>
         let relink = relink_since.is_none_or(|since| row.updated_at.is_some_and(|at| at.0 >= since));
         match pr_index.get(&provider_id) {
             Some(&index) => {
-                if relink && (state.pull_requests[index].head_sha != row.head_sha || !linked.contains(&provider_id)) {
+                if relink
+                    && (state.pull_requests[index].head_sha != row.head_sha
+                        || state.pull_requests[index].target_branch != row.target_branch
+                        || !linked.contains(&provider_id))
+                {
                     needs_links.insert(provider_id.clone());
                 }
                 state.pull_requests[index] = row;
@@ -565,7 +573,9 @@ fn sync_repository(state: &mut State, github: &mut GitHub, ctx: &RepoContext<'_>
             }
         }
         numbers.sort_unstable();
-        refspecs.extend(numbers.iter().map(|n| pull_refspec(*n)));
+        let branch_refspecs = refspecs.clone();
+        let pull_refspecs: Vec<String> = numbers.iter().map(|n| pull_refspec(*n)).collect();
+        refspecs.extend(pull_refspecs.iter().cloned());
         let cursor = watermark.git_cursor.expect("shallow mode requires a Git cursor");
         let shallow_since = format_timestamp(cursor.0 - i64::from(ctx.args.overlap_days) * DAY);
         eprintln!(
@@ -573,9 +583,15 @@ fn sync_repository(state: &mut State, github: &mut GitHub, ctx: &RepoContext<'_>
             branches.join(", "),
             numbers.len()
         );
-        if let Err(error) = repo.fetch(&[format!("--shallow-since={shallow_since}")], &refspecs) {
-            eprintln!("  git: shallow fetch failed ({error:#}); retrying with --depth=1");
-            repo.fetch(&["--depth=1".into()], &refspecs)?;
+        if let Err(error) = repo.fetch(&[format!("--shallow-since={shallow_since}")], &branch_refspecs) {
+            eprintln!("  git: shallow branch fetch failed ({error:#}); retrying with --depth=1");
+            repo.fetch(&["--depth=1".into()], &branch_refspecs)?;
+        }
+        if !pull_refspecs.is_empty()
+            && let Err(error) = repo.fetch(&[format!("--shallow-since={shallow_since}")], &pull_refspecs)
+        {
+            eprintln!("  git: shallow pull ref fetch failed ({error:#}); retrying with --depth=1");
+            repo.fetch(&["--depth=1".into()], &pull_refspecs)?;
         }
     }
 
@@ -917,10 +933,16 @@ fn resolve_accounts(
         }
     }
 
+    let mut login_counts: HashMap<String, usize> = HashMap::new();
+    for contributor in &state.contributors {
+        if !contributor.login.is_empty() {
+            *login_counts.entry(contributor.login.to_lowercase()).or_default() += 1;
+        }
+    }
     let login_index: HashMap<String, String> = state
         .contributors
         .iter()
-        .filter(|c| !c.login.is_empty())
+        .filter(|c| !c.login.is_empty() && login_counts.get(&c.login.to_lowercase()).copied() == Some(1))
         .map(|c| (c.login.to_lowercase(), c.id.clone()))
         .collect();
     let mut unknown: HashMap<String, (String, Role)> = HashMap::new();
@@ -932,9 +954,10 @@ fn resolve_accounts(
                 continue;
             }
             let lookup = match parse_noreply(&email) {
-                Some(Noreply::WithId { id, login }) => {
+                Some(Noreply::WithId { id, login }) if id.parse::<i64>().is_ok_and(|n| n > 0) => {
+                    let database_id = id.parse::<i64>().expect("checked positive");
                     let account = Account {
-                        database_id: id.parse().unwrap_or_default(),
+                        database_id,
                         account_type: if login.to_lowercase().ends_with("[bot]") {
                             "Bot".into()
                         } else {
@@ -1058,14 +1081,15 @@ fn valid_login(login: &str) -> bool {
     !login.is_empty() && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// Refresh public profiles that were never checked or are older than 90 days.
+/// Refresh public profiles that were never checked or are older than 7 days.
 fn refresh_profiles(state: &mut State, github: &mut GitHub, now: Ts) -> Result<usize> {
     let due: Vec<(usize, String)> = state
         .contributors
         .iter()
         .enumerate()
         .filter(|(_, c)| {
-            valid_login(c.login.trim())
+            !c.identity_kind.eq_ignore_ascii_case("BOT")
+                && valid_login(c.login.trim())
                 && (!c.profile_name_checked
                     || c.profile_observed_at.is_none_or(|t| now.0 - t.0 >= PROFILE_REFRESH_SECONDS))
         })
@@ -1079,12 +1103,16 @@ fn refresh_profiles(state: &mut State, github: &mut GitHub, now: Ts) -> Result<u
     let profiles = github.users(&logins)?;
     let mut updated = 0;
     for (position, login) in due {
+        let row = &mut state.contributors[position];
         let Some(Some(profile)) = profiles.get(&login) else {
+            row.profile_observed_at = Some(now);
+            row.profile_name_checked = true;
             continue;
         };
-        let row = &mut state.contributors[position];
         // A login can move to a different account; never mix two identities.
         if !row.provider_user_id.is_empty() && row.provider_user_id != profile.database_id.to_string() {
+            row.profile_observed_at = Some(now);
+            row.profile_name_checked = true;
             continue;
         }
         apply_profile(row, profile, now);

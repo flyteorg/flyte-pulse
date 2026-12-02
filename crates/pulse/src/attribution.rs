@@ -14,6 +14,7 @@ static AI_TRAILER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*(Co-Authored-By|Assisted-By)\s*:\s*(.*?)\s*$").expect("valid regex"));
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 static PERSON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.*?)\s*<([^<>]+)>\s*$").unwrap());
+static ANGLE_BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^<>]*>").unwrap());
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b").unwrap());
 static CONTEXT_NOTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s*\([^)]*(?:context|ctx|window)[^)]*\)").unwrap());
@@ -132,11 +133,14 @@ pub fn ai_model_identity(value: &str) -> AiIdentity {
         }
     }
     // Claude Code is a product name; "Code" identifies the product, not a model.
+    let mut claude_code = false;
     if provider == "Claude" {
-        model_name = strip_separators(&CLAUDE_PRODUCT.replacen(&model_name, 1, "")).to_string();
+        let stripped = strip_separators(&CLAUDE_PRODUCT.replacen(&model_name, 1, "")).to_string();
+        claude_code = stripped != model_name;
+        model_name = stripped;
     }
     if matches!(model_name.to_lowercase().as_str(), "" | "claude" | "code" | "unspecified" | "unspecified model")
-        || TOOL_VERSION.is_match(&model_name)
+        || (claude_code && TOOL_VERSION.is_match(&model_name))
     {
         return AiIdentity {
             key: format!("{}:unspecified model", provider.to_lowercase()),
@@ -165,6 +169,11 @@ pub fn ai_model_identity(value: &str) -> AiIdentity {
     }
 }
 
+/// Replace any email addresses in `value` with `[email]`.
+pub fn redact_emails(value: &str) -> String {
+    EMAIL.replace_all(value, "[email]").into_owned()
+}
+
 /// The display name in a trailer value such as `Name <email>`, never the email.
 pub fn trailer_person(value: &str) -> String {
     let value = value.trim();
@@ -174,10 +183,18 @@ pub fn trailer_person(value: &str) -> String {
             if name.is_empty() {
                 captures[2].split('@').next().unwrap_or_default().to_string()
             } else {
-                name.to_string()
+                SPACES.replace_all(&EMAIL.replace_all(name, ""), " ").trim().to_string()
             }
         }
-        None => value.to_string(),
+        None => {
+            let without_brackets = ANGLE_BRACKETS.replace_all(value, " ");
+            let without_emails = EMAIL.replace_all(&without_brackets, " ");
+            let cleaned = SPACES.replace_all(&without_emails, " ").trim().to_string();
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+            EMAIL.find(value).map(|m| m.as_str().split('@').next().unwrap_or_default().to_string()).unwrap_or_default()
+        }
     }
 }
 
@@ -246,11 +263,6 @@ pub fn trailers(message: &str) -> Vec<(TrailerRole, String)> {
             (role, captures[2].to_string())
         })
         .collect()
-}
-
-/// Full trailer lines, used to keep attribution while dropping commit bodies.
-pub fn trailer_lines(message: &str) -> Vec<String> {
-    AI_TRAILER.find_iter(message).map(|m| m.as_str().to_string()).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +382,11 @@ mod tests {
         let noted = ai_model_identity("Claude Code 2.1.157 / Claude Opus 4.7 (1M context)");
         assert_eq!((noted.model.as_str(), noted.version.as_str()), ("Opus 4", "4.7"));
         assert_eq!(identity("Claude Code 2.1.81").0, "claude:unspecified model");
+        // Non-Claude-Code model versions are preserved.
+        assert_eq!(identity("DeepSeek 2.5").0, "deepseek:2");
+        assert_eq!(ai_model_identity("DeepSeek 2.5").version, "2.5");
+        assert_eq!(identity("Qwen 2.5").0, "qwen:2");
+        assert_eq!(identity("Claude 3.5").0, "claude:3");
     }
 
     #[test]
@@ -382,6 +399,9 @@ mod tests {
         assert_eq!(trailer_person(&found[0].1), "Jane");
         assert_eq!(trailer_identity_candidates(&found[0].1), vec!["Jane", "jane"]);
         assert_eq!(trailer_person("<bob@example.com>"), "bob");
+        assert_eq!(trailer_person("Claude claude@anthropic.com"), "Claude");
+        assert_eq!(trailer_person("Claude <user@example.com> (Opus 4)"), "Claude (Opus 4)");
+        assert_eq!(trailer_person("only@example.com"), "only");
         assert_eq!(commit_subject("\nMail me@example.com now\nCo-authored-by: x"), "Mail [email] now");
     }
 

@@ -127,7 +127,8 @@ const DAY_MS = 86400000;
 function daysOpen(row) {
   const end = row.merged_at || (row.state === "open" ? Date.now() : null);
   if (!row.created_at || !end) return null;
-  return Math.max(0, Math.floor((new Date(end) - new Date(row.created_at)) / DAY_MS));
+  const diff = new Date(end) - new Date(row.created_at);
+  return Number.isNaN(diff) ? null : Math.max(0, Math.floor(diff / DAY_MS));
 }
 
 // Pull requests, newest first unless `sort` says otherwise. `repository`, `author`, and

@@ -1,6 +1,7 @@
 //! Line-based edits of companies.yaml and affiliations.yaml. Editing lines instead
 //! of re-serializing keeps the reviewed files' comments and layout intact.
 
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -8,7 +9,16 @@ use pulse_core::state::Contributor;
 
 use super::{Change, Discovery};
 use crate::companies::load_company_catalog;
-use crate::config_format::{sort_affiliations, sort_companies};
+use crate::config_format::{sort_affiliations, sort_companies, unquote_yaml};
+
+fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(content.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
+}
 
 /// Apply the discovery's edits to the config files after validating the result.
 pub fn apply(discovery: &Discovery, config_dir: &Path, contributors: &[Contributor]) -> Result<()> {
@@ -21,24 +31,32 @@ pub fn apply(discovery: &Discovery, config_dir: &Path, contributors: &[Contribut
         companies.add_list_item(&mapping.company_id, "aliases", &scalar(&mapping.alias));
     }
     for mapping in &discovery.domains {
-        companies.add_list_item(&mapping.company_id, "domains", &mapping.domain);
+        companies.add_list_item(&mapping.company_id, "domains", &scalar(&mapping.domain));
     }
     for company in &discovery.companies {
         companies.append(&[
             format!("- id: {}", company.id),
             format!("  canonical_name: {}", scalar(&company.canonical_name)),
-            format!("  website_url: {}", company.website_url),
+            format!("  website_url: {}", scalar(&company.website_url)),
             "  aliases:".to_string(),
             format!("  - {}", scalar(&company.alias)),
         ]);
         if !company.domains.is_empty() {
             companies.append(&["  domains:".to_string()]);
-            companies.append(&company.domains.iter().map(|d| format!("  - {d}")).collect::<Vec<_>>());
+            companies.append(&company.domains.iter().map(|d| format!("  - {}", scalar(d))).collect::<Vec<_>>());
         }
     }
 
-    // Periods to add, by username; they join the person's entry or start a new one.
-    let mut appended: Vec<(String, Vec<String>)> = Vec::new();
+    // Apply earlier periods first so `apply_change` sees their end dates and never overlaps them.
+    for period in &discovery.periods {
+        affiliations.append_period(
+            &period.login,
+            &period.contributor_id,
+            &dated(&period.company_id, &period.valid_from, &period.valid_until),
+        );
+    }
+    // Periods to add, by (username, contributor_id); they join the person's entry or start a new one.
+    let mut appended: Vec<(String, String, Vec<String>)> = Vec::new();
     for change in &discovery.changes {
         affiliations.apply_change(change, &mut appended);
     }
@@ -50,13 +68,10 @@ pub fn apply(discovery: &Discovery, config_dir: &Path, contributors: &[Contribut
             Some(valid_from) => open_period(&affiliation.company_id, valid_from),
             None => undated(&affiliation.company_id),
         };
-        appended.push((affiliation.login.clone(), period));
+        appended.push((affiliation.login.clone(), String::new(), period));
     }
-    for period in &discovery.periods {
-        appended.push((period.login.clone(), dated(&period.company_id, &period.valid_from, &period.valid_until)));
-    }
-    for (login, period) in appended {
-        affiliations.append_period(&login, &period);
+    for (login, contributor_id, period) in appended {
+        affiliations.append_period(&login, &contributor_id, &period);
     }
     // New entries land in sorted position; the pull request describes them.
     let companies = sort_companies(&companies.text());
@@ -67,22 +82,25 @@ pub fn apply(discovery: &Discovery, config_dir: &Path, contributors: &[Contribut
     std::fs::write(staging.path().join("companies.yaml"), &companies)?;
     std::fs::write(staging.path().join("affiliations.yaml"), &affiliations)?;
     load_company_catalog(staging.path(), contributors).context("the proposed config edits are invalid")?;
-    std::fs::write(&companies_path, companies)?;
-    std::fs::write(&affiliations_path, affiliations)?;
+    write_atomic(&companies_path, &companies)?;
+    write_atomic(&affiliations_path, &affiliations)?;
     Ok(())
 }
 
 /// A string as a YAML scalar: plain, like hand-written entries, unless YAML would
 /// read it differently (as a boolean, null, or number, or because of indicator
-/// characters or surrounding spaces); then single-quoted.
+/// characters or surrounding spaces); then single-quoted (or JSON double-quoted if
+/// it contains control characters such as newlines, so entries stay single-line).
 fn scalar(value: &str) -> String {
+    if value.chars().any(char::is_control) {
+        return serde_json::to_string(value).unwrap_or_else(|_| "''".to_string());
+    }
     let plain = !value.is_empty()
         && value.trim() == value
         && !value.starts_with(|c: char| c.is_ascii_digit() || "-?:,[]{}#&*!|>'\"%@`+.~".contains(c))
         && !value.ends_with(':')
         && !value.contains(": ")
         && !value.contains(" #")
-        && !value.chars().any(char::is_control)
         && !matches!(
             value.to_ascii_lowercase().as_str(),
             "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n" | "null"
@@ -108,7 +126,7 @@ fn dated(company_id: &str, valid_from: &str, valid_until: &str) -> Vec<String> {
 }
 
 fn unquote(value: &str) -> String {
-    value.trim().trim_matches(|c| c == '\'' || c == '"').to_string()
+    unquote_yaml(value)
 }
 
 struct Lines {
@@ -187,6 +205,17 @@ impl Lines {
                 self.lines.insert(line + 1, format!("  - {value}"));
             }
             Some(line) => {
+                let rest =
+                    self.lines[line].trim_start().strip_prefix(&format!("{key}:")).map(str::trim).unwrap_or_default();
+                if rest.starts_with('[') && rest.ends_with(']') {
+                    if let Ok(items) = serde_yaml_ng::from_str::<Vec<String>>(rest) {
+                        self.lines[line] = format!("  {key}:");
+                        let mut expanded: Vec<String> = items.iter().map(|i| format!("  - {}", scalar(i))).collect();
+                        expanded.push(format!("  - {value}"));
+                        self.lines.splice(line + 1..line + 1, expanded);
+                    }
+                    return;
+                }
                 let mut insert = line + 1;
                 while insert < block.end && self.lines[insert].starts_with("  - ") {
                     insert += 1;
@@ -204,7 +233,7 @@ impl Lines {
     fn contributor_block(&self, login: &str, contributor_id: &str) -> Option<Block> {
         self.blocks().into_iter().find(|b| {
             self.field(*b, "username").is_some_and(|u| u.trim_start_matches('@').eq_ignore_ascii_case(login))
-                || self.field(*b, "contributor_id").as_deref() == Some(contributor_id)
+                || (!contributor_id.is_empty() && self.field(*b, "contributor_id").as_deref() == Some(contributor_id))
         })
     }
 
@@ -244,8 +273,8 @@ impl Lines {
     }
 
     /// Add a period to a contributor's entry, creating the entry when it is missing.
-    fn append_period(&mut self, login: &str, period: &[String]) {
-        match self.contributor_block(login, "") {
+    fn append_period(&mut self, login: &str, contributor_id: &str, period: &[String]) {
+        match self.contributor_block(login, contributor_id) {
             Some(block) => {
                 let end = self.periods(block).last().map_or(block.end, |p| p.end);
                 if self.field_line(block, "companies").is_none() {
@@ -256,7 +285,7 @@ impl Lines {
                 }
             }
             None => {
-                let mut entry = vec![format!("- username: {login}"), "  companies:".to_string()];
+                let mut entry = vec![format!("- username: {}", scalar(login)), "  companies:".to_string()];
                 entry.extend(period.iter().cloned());
                 self.append(&entry);
             }
@@ -275,10 +304,14 @@ impl Lines {
     }
 
     /// End the current affiliation on the change date and start the new one.
-    fn apply_change(&mut self, change: &Change, appended: &mut Vec<(String, Vec<String>)>) {
+    fn apply_change(&mut self, change: &Change, appended: &mut Vec<(String, String, Vec<String>)>) {
         let Some(block) = self.contributor_block(&change.login, &change.contributor_id) else {
             if !change.to.is_empty() {
-                appended.push((change.login.clone(), open_period(&change.to, &change.date)));
+                appended.push((
+                    change.login.clone(),
+                    change.contributor_id.clone(),
+                    open_period(&change.to, &change.date),
+                ));
             }
             return;
         };
@@ -297,12 +330,28 @@ impl Lines {
             .unwrap_or_default();
 
         if let Some(period) = open {
+            if self.period_field(period, "from").as_deref() == Some(change.date.as_str()) {
+                // Same-day change: update the open period in place instead of creating a zero-length period.
+                if !change.to.is_empty() {
+                    let line = self.period_field_line(period, "company").unwrap_or(period.start);
+                    self.lines[line] = format!("  - company: {}", change.to);
+                } else if periods.len() == 1 {
+                    self.lines.drain(block.start..block.end);
+                } else {
+                    self.lines.drain(period.start..period.end);
+                }
+                return;
+            }
             let line = self.period_field_line(period, "from").unwrap_or(period.end - 1);
             self.lines.insert(line + 1, format!("    until: '{}'", change.date));
         } else if !change.from.is_empty() && has_undated {
             let start = std::cmp::max(change.first_activity.clone(), earlier_end);
             if !start.is_empty() && start < change.date {
-                appended.push((change.login.clone(), dated(&change.from, &start, &change.date)));
+                appended.push((
+                    change.login.clone(),
+                    change.contributor_id.clone(),
+                    dated(&change.from, &start, &change.date),
+                ));
             }
         }
 
@@ -328,7 +377,11 @@ impl Lines {
                     self.lines.drain(period.start..period.end);
                 }
             }
-            (None, false) => appended.push((change.login.clone(), open_period(&change.to, &change.date))),
+            (None, false) => appended.push((
+                change.login.clone(),
+                change.contributor_id.clone(),
+                open_period(&change.to, &change.date),
+            )),
             (None, true) => {}
         }
     }
@@ -364,6 +417,7 @@ mod tests {
             ("[Acme]", "'[Acme]'"),
             ("- Acme", "'- Acme'"),
             ("", "''"),
+            ("Line 1\nLine 2", "\"Line 1\\nLine 2\""),
         ];
         for (value, expected) in quoted {
             assert_eq!(scalar(value), expected);

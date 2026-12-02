@@ -18,6 +18,11 @@ pub(crate) fn profile_affiliations(
     companies: &HashMap<&str, &Company>,
     day: &str,
 ) -> Vec<Value> {
+    let has_active_dated = std::iter::once(current).chain(periods).any(|a| {
+        let start = a.valid_from.as_str();
+        let end = a.valid_until.as_str();
+        !start.is_empty() && start <= day && (end.is_empty() || day < end)
+    });
     let mut seen = HashSet::new();
     let mut rows: Vec<(bool, String, Value)> = Vec::new();
     for affiliation in std::iter::once(current).chain(periods) {
@@ -41,7 +46,8 @@ pub(crate) fn profile_affiliations(
             .map(|c| c.website_url.clone())
             .filter(|w| !w.is_empty())
             .unwrap_or_else(|| affiliation.website_url.clone());
-        let is_current = end.is_empty() || day < end;
+        let is_current =
+            if start.is_empty() && end.is_empty() { !has_active_dated } else { end.is_empty() || day < end };
         let mut value = serde_json::to_value(affiliation).unwrap_or_default();
         value["company_id"] = json!(company_id);
         value["company_name"] = json!(company_name);
@@ -84,6 +90,11 @@ impl View<'_> {
         let mut repo_names: HashMap<(u32, u32), String> = HashMap::new();
         for (index, repo) in data.snapshot.repositories.iter().enumerate() {
             let index = index as u32;
+            if repo.target_branches.len() > 1 {
+                let display = repo.full_name();
+                repo_names.insert((index, 0), display.clone());
+                repository_options.push(json!({"id": data.repo_path(index), "target_branch": "", "name": display}));
+            }
             for branch in repo.branch_views() {
                 let display = data.repository_label(index, branch.map(|b| (b.name.as_str(), b.label.as_str())));
                 let branch_name = branch.map_or("", |b| b.name.as_str());
@@ -172,27 +183,32 @@ impl View<'_> {
             }
             value
         };
-        let mut rows: Vec<Value> = companies
-            .iter()
-            .enumerate()
-            .map(|(index, company)| {
-                let mut row = company_value(company);
-                let values = totals.get(&(index as u32)).copied().unwrap_or_default();
-                for (key, value) in metric_values(&values) {
-                    row[key] = value;
-                }
-                row["profile_matches"] = json!(matches.get(&company.id).map_or(0, Vec::len));
-                row
-            })
-            .collect();
-        rows.sort_by_cached_key(|v| {
-            (
-                -v["pull_requests_opened"].as_i64().unwrap_or(0),
-                -v["commits"].as_i64().unwrap_or(0),
-                -v["profile_matches"].as_i64().unwrap_or(0),
-                fold(v["canonical_name"].as_str().unwrap_or_default()),
-            )
-        });
+        let rows: Vec<Value> = if selected.is_some() {
+            Vec::new()
+        } else {
+            let mut rows: Vec<Value> = companies
+                .iter()
+                .enumerate()
+                .map(|(index, company)| {
+                    let mut row = company_value(company);
+                    let values = totals.get(&(index as u32)).copied().unwrap_or_default();
+                    for (key, value) in metric_values(&values) {
+                        row[key] = value;
+                    }
+                    row["profile_matches"] = json!(matches.get(&company.id).map_or(0, Vec::len));
+                    row
+                })
+                .collect();
+            rows.sort_by_cached_key(|v| {
+                (
+                    -v["pull_requests_opened"].as_i64().unwrap_or(0),
+                    -v["commits"].as_i64().unwrap_or(0),
+                    -v["profile_matches"].as_i64().unwrap_or(0),
+                    fold(v["canonical_name"].as_str().unwrap_or_default()),
+                )
+            });
+            rows
+        };
         let percent = if coverage_total > 0 {
             (1000.0 * coverage_reviewed as f64 / coverage_total as f64).round() / 10.0
         } else {
@@ -239,7 +255,7 @@ impl View<'_> {
                     let mut row = json!({
                         "id": data.repo_path(*repo),
                         "target_branch": data.branch(*branch),
-                        "name": repo_names.get(&(*repo, *branch)).cloned().unwrap_or_else(|| data.repo_path(*repo).to_string()),
+                        "name": repo_names.get(&(*repo, *branch)).cloned().unwrap_or_else(|| data.repo(*repo).full_name()),
                     });
                     for (key, value) in metric_values(v) {
                         row[key] = value;

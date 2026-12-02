@@ -40,19 +40,30 @@ pub fn format_date(days: i32) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+fn parse_digits<T: std::str::FromStr>(value: &str) -> Option<T> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
 /// Parse the leading `YYYY-MM-DD` of a date or timestamp string.
 pub fn parse_date(value: &str) -> Option<i32> {
     let bytes = value.as_bytes();
     if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
-    let year: i32 = value.get(0..4)?.parse().ok()?;
-    let month: u32 = value.get(5..7)?.parse().ok()?;
-    let day: u32 = value.get(8..10)?.parse().ok()?;
+    let year: i32 = parse_digits(value.get(0..4)?)?;
+    let month: u32 = parse_digits(value.get(5..7)?)?;
+    let day: u32 = parse_digits(value.get(8..10)?)?;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    Some(days_from_civil(year, month, day))
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    Some(days)
 }
 
 /// Parse RFC 3339 / ISO 8601 timestamps such as `2026-10-18T06:02:37.945611Z`,
@@ -66,12 +77,22 @@ pub fn parse_timestamp(value: &str) -> Option<i64> {
     }
     let rest = rest.strip_prefix(['T', 't', ' '])?;
     let time = rest.get(0..8)?;
-    let hour: i64 = time.get(0..2)?.parse().ok()?;
-    let minute: i64 = time.get(3..5)?.parse().ok()?;
-    let second: i64 = time.get(6..8)?.parse().ok()?;
+    let time_bytes = time.as_bytes();
+    if time_bytes[2] != b':' || time_bytes[5] != b':' {
+        return None;
+    }
+    let hour: i64 = parse_digits(time.get(0..2)?)?;
+    let minute: i64 = parse_digits(time.get(3..5)?)?;
+    let second: i64 = parse_digits(time.get(6..8)?)?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
     let mut tail = &rest[8..];
     if let Some(fraction) = tail.strip_prefix('.') {
         let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
         tail = &fraction[digits..];
     }
     let offset = match tail {
@@ -82,12 +103,17 @@ pub fn parse_timestamp(value: &str) -> Option<i64> {
                 b'-' => -1,
                 _ => return None,
             };
-            let digits: String = tail[1..].chars().filter(char::is_ascii_digit).collect();
-            if digits.len() != 4 {
+            let tz = &tail[1..];
+            let (hours_str, minutes_str) = match tz.as_bytes() {
+                [h1, h2, b':', m1, m2] if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) => (&tz[0..2], &tz[3..5]),
+                [h1, h2, m1, m2] if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) => (&tz[0..2], &tz[2..4]),
+                _ => return None,
+            };
+            let hours: i64 = hours_str.parse().ok()?;
+            let minutes: i64 = minutes_str.parse().ok()?;
+            if hours > 23 || minutes > 59 {
                 return None;
             }
-            let hours: i64 = digits[0..2].parse().ok()?;
-            let minutes: i64 = digits[2..4].parse().ok()?;
             sign * (hours * 3600 + minutes * 60)
         }
     };
@@ -158,5 +184,16 @@ mod tests {
         assert_eq!(format_timestamp(base), "2026-10-18T06:02:37Z");
         assert_eq!(format_iso(base), "2026-10-18T06:02:37+00:00");
         assert_eq!(parse_timestamp("nope"), None);
+        // Invalid calendar dates and malformed timestamps are rejected.
+        assert_eq!(parse_date("2025-02-30"), None);
+        assert_eq!(parse_date("2025-04-31"), None);
+        assert_eq!(parse_date("+202-+1-+5"), None);
+        assert_eq!(parse_date("2024-02-29"), Some(days_from_civil(2024, 2, 29)));
+        assert_eq!(parse_timestamp("2026-10-18T99:00:00Z"), None);
+        assert_eq!(parse_timestamp("2026-10-18T06x02x37Z"), None);
+        assert_eq!(parse_timestamp("2026-10-18T06:02:37+0foo0bar0baz0"), None);
+        assert_eq!(parse_timestamp("2026-10-18T06:02:37.Z"), None);
+        assert_eq!(parse_timestamp("2026-10-18T06:02:37+25:00"), None);
+        assert_eq!(parse_timestamp("2026-10-17T23:02:37-0700"), Some(base));
     }
 }

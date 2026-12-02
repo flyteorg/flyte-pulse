@@ -16,15 +16,16 @@ if git diff --quiet -- "${files[@]}"; then
   exit 0
 fi
 
+pr="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
 if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
   git fetch --quiet origin "$branch"
   # Someone else pushed to the branch: keep their edits until it is merged or closed.
-  if [ "$(git log -1 --format=%ae "origin/$branch")" != "$bot_email" ]; then
+  if [ -n "$pr" ] && [ "$(git log -1 --format=%ae "origin/$branch")" != "$bot_email" ]; then
     echo "::notice::$branch has commits from someone else; not updating it."
     exit 0
   fi
   # The same proposals are already open.
-  if git diff --quiet "origin/$branch" -- "${files[@]}"; then
+  if [ -n "$pr" ] && git diff --quiet "origin/$branch" -- "${files[@]}"; then
     echo "The open pull request already has these proposals."
     exit 0
   fi
@@ -36,7 +37,6 @@ git -c user.name="$bot_name" -c user.email="$bot_email" \
   commit --quiet --signoff -m "Propose company and affiliation updates"
 git push --quiet --force origin "$branch"
 
-pr="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
 if [ -z "$pr" ]; then
   gh pr create --base main --head "$branch" \
     --title "Company and affiliation updates" --body-file "$report"

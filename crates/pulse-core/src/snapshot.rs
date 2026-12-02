@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::{Language, TargetBranch};
 
-pub const MAGIC: &[u8; 8] = b"PULSE\x00\x00\x06";
+pub const MAGIC: &[u8; 8] = b"PULSE\x00\x00\x07";
 pub const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -104,7 +104,7 @@ pub struct Person {
     pub is_bot: bool,
     /// Current affiliation at build time (profile match or curated mapping).
     pub affiliation: Affiliation,
-    /// Curated dated periods.
+    /// Curated affiliations (dated periods and any undated fallback).
     pub affiliations: Vec<Affiliation>,
     /// Day ranges (`[start, end)`) at a maintainer company; activity on other days is
     /// community activity.
@@ -369,7 +369,7 @@ impl CommitRecord {
 }
 
 pub fn parse_sha(value: &str) -> Option<[u8; 20]> {
-    if value.len() != 40 {
+    if value.len() != 40 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut sha = [0u8; 20];
@@ -401,6 +401,73 @@ impl Snapshot {
         let payload = bytes
             .strip_prefix(MAGIC.as_slice())
             .ok_or_else(|| DecodeError("not a Pulse snapshot, or built for a different version of the site".into()))?;
-        postcard::from_bytes(payload).map_err(|e| DecodeError(format!("invalid snapshot: {e}")))
+        let snapshot: Self =
+            postcard::from_bytes(payload).map_err(|e| DecodeError(format!("invalid snapshot: {e}")))?;
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    fn validate(&self) -> Result<(), DecodeError> {
+        let check = |index: u32, len: usize, field: &str| -> Result<(), DecodeError> {
+            if (index as usize) < len {
+                Ok(())
+            } else {
+                Err(DecodeError(format!("invalid snapshot: {field} index {index} out of bounds (len {len})")))
+            }
+        };
+        let check_opt = |index: u32, len: usize, field: &str| -> Result<(), DecodeError> {
+            if index == NONE { Ok(()) } else { check(index, len, field) }
+        };
+        let repos = self.repositories.len();
+        let branches = self.branches.len();
+        let keys = self.contributors.len() + self.extra_keys.len();
+        let companies = self.companies.len() + 1;
+        let ai_ids = self.ai_identities.len();
+        let prs = self.pull_requests.len();
+        let commits = self.commits.len();
+
+        for row in &self.metrics {
+            check(row.repo, repos, "metric.repo")?;
+            check(row.branch, branches, "metric.branch")?;
+            check_opt(row.key, keys, "metric.key")?;
+        }
+        for row in &self.company_metrics {
+            check(row.repo, repos, "company_metric.repo")?;
+            check(row.branch, branches, "company_metric.branch")?;
+            check(row.company, companies, "company_metric.company")?;
+        }
+        for row in &self.company_coverage {
+            check(row.repo, repos, "company_coverage.repo")?;
+            check(row.branch, branches, "company_coverage.branch")?;
+        }
+        for pr in &self.pull_requests {
+            check(pr.repo, repos, "pull_request.repo")?;
+            check(pr.branch, branches, "pull_request.branch")?;
+            check_opt(pr.author, keys, "pull_request.author")?;
+            check_opt(pr.author_ai_identity, ai_ids, "pull_request.author_ai_identity")?;
+            check_opt(pr.author_provider_identity, ai_ids, "pull_request.author_provider_identity")?;
+        }
+        for commit in &self.commits {
+            check(commit.repo, repos, "commit.repo")?;
+            check_opt(commit.author, keys, "commit.author")?;
+            check_opt(commit.committer, keys, "commit.committer")?;
+            if let Some(ai) = &commit.ai {
+                check_opt(ai.ai_author_identity, ai_ids, "commit.ai.ai_author_identity")?;
+                check_opt(ai.author_provider_identity, ai_ids, "commit.ai.author_provider_identity")?;
+                for name in ai.coauthors.iter().chain(&ai.assistants) {
+                    check_opt(name.contributor, keys, "commit.ai.name.contributor")?;
+                    check(name.identity, ai_ids, "commit.ai.name.identity")?;
+                }
+                for trailer in &ai.trailers {
+                    check_opt(trailer.resolved, keys, "commit.ai.trailer.resolved")?;
+                    check_opt(trailer.ai_identity, ai_ids, "commit.ai.trailer.ai_identity")?;
+                }
+            }
+        }
+        for &(pr, commit) in &self.pr_commits {
+            check(pr, prs, "pr_commits.pr")?;
+            check(commit, commits, "pr_commits.commit")?;
+        }
+        Ok(())
     }
 }

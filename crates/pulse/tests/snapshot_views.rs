@@ -506,3 +506,125 @@ fn contributor_journey() {
     assert_eq!(get(&data, "/api/users/github%3A1/journey")["contributor"]["id"], "github/alice");
     assert_eq!(data.request("/api/users/github/nobody/journey", today()).unwrap_err().status, 404);
 }
+
+#[test]
+fn audit_regressions_covered() {
+    // 1. Branch-scoped new_human_contributors matches between repository_list and repository_detail.
+    let data = dataset();
+    let repos = get(&data, "/api/repositories")["repositories"].clone();
+    let v2_list = repos.as_array().unwrap().iter().find(|r| r["name"] == "flyteorg/flyte · v2").unwrap();
+    let v2_detail = get(&data, "/api/repositories/github/flyteorg/flyte?days=365&target_branch=main");
+    let v1_list = repos.as_array().unwrap().iter().find(|r| r["name"] == "flyteorg/flyte · v1").unwrap();
+    let v1_detail = get(&data, "/api/repositories/github/flyteorg/flyte?days=365&target_branch=master");
+    assert_eq!(v2_list["summary"]["new_human_contributors"], 2, "Alice and co-author Bob on main");
+    assert_eq!(v2_detail["summary"]["new_human_contributors"], 2);
+    assert_eq!(v1_list["summary"]["new_human_contributors"], 1, "only Bob contributed on master");
+    assert_eq!(v1_detail["summary"]["new_human_contributors"], 1);
+
+    // 2. Case-insensitive company routes and multi-branch repo-wide option.
+    let union = get(&data, "/api/companies/Union?days=all");
+    assert_eq!(union["company"]["id"], "union");
+    let options = union["repository_options"].as_array().unwrap();
+    assert!(
+        options.iter().any(|o| o["id"] == "github/flyteorg/flyte" && o["target_branch"] == ""),
+        "multi-branch repo needs a repository-wide option for Overview links: {options:?}"
+    );
+
+    // 3. Mixed-case provider URL resolves.
+    let claude = get(&data, "/api/ai-contributors/provider%3AClaude?days=all");
+    assert_eq!(claude["summary"]["commits_ai_coauthored"], 1);
+
+    // 4. Undated fallback persists alongside an active dated independent period; curated independent has name.
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config.path().join("companies.yaml"),
+        std::fs::read_to_string(fixtures().join("companies.yaml")).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        config.path().join("affiliations.yaml"),
+        "affiliations:\n- username: alice\n  companies:\n  - company: union\n  - company: independent\n    from: '2026-10-03'\n",
+    )
+    .unwrap();
+    let active_dated = dataset_with_config(state(), config.path());
+    let alice = get(&active_dated, "/api/users/github/alice?days=all");
+    assert_eq!(alice["contributor"]["affiliation"]["company_name"], "Independent");
+    let history = alice["contributor"]["affiliation_history"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "both dated independent and undated union fallback must appear: {history:?}");
+    let current_ids: Vec<&str> =
+        history.iter().filter(|a| a["is_current"] == true).map(|a| a["company_id"].as_str().unwrap()).collect();
+    assert_eq!(current_ids, ["independent"], "only the active dated period is current");
+    let union_detail = get(&active_dated, "/api/companies/union?days=all");
+    assert_eq!(union_detail["profile_matches"].as_array().unwrap().len(), 1);
+    let journey = get(&active_dated, "/api/users/github/alice/journey");
+    let aff_events: Vec<(&str, &str)> = journey["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "affiliation")
+        .map(|e| (e["date"].as_str().unwrap(), e["title"].as_str().unwrap()))
+        .collect();
+    assert_eq!(aff_events, [("2026-10-01", "Contributing from Union"), ("2026-10-03", "Independent contributor")]);
+
+    // 5. AI PR in range with an older commit is still attributed; bot open PRs excluded; committer-only days=all works.
+    let mut s = state();
+    s.contributors.push(person("github:4", "committer-only", "Committer Only", "HUMAN"));
+    s.pull_requests.push(PullRequest {
+        repository_id: "github.com:R2".into(),
+        provider_id: "201".into(),
+        number: 4,
+        author_contributor_id: "github:3".into(),
+        title: "Open bot PR".into(),
+        state: "open".into(),
+        created_at: ts("2026-07-01T00:00:00Z"),
+        updated_at: ts("2026-07-01T00:00:00Z"),
+        target_branch: "master".into(),
+        ..PullRequest::default()
+    });
+    // PR opened on Oct 9 linking a commit from Aug 1 (outside 30-day window).
+    s.pull_requests.push(PullRequest {
+        repository_id: "github.com:R1".into(),
+        provider_id: "102".into(),
+        number: 10,
+        author_contributor_id: "github:1".into(),
+        title: "Old branch with AI".into(),
+        state: "open".into(),
+        created_at: ts("2026-10-09T10:00:00Z"),
+        target_branch: "main".into(),
+        ..PullRequest::default()
+    });
+    s.commits.push(Commit {
+        repository_id: "github.com:R1".into(),
+        sha: "e".repeat(40),
+        author_contributor_id: "github:1".into(),
+        committer_contributor_id: "github:4".into(),
+        committed_at: ts("2026-08-01T10:00:00Z"),
+        message: "Old AI commit\n\nAssisted-By: Codex".into(),
+        ..Commit::default()
+    });
+    s.pull_request_commits.push(PullRequestCommit {
+        repository_id: "github.com:R1".into(),
+        pull_request_id: "102".into(),
+        commit_sha: "e".repeat(40),
+    });
+    let extended = dataset_of(s);
+    // Bot's open PR is excluded from open/stale counts.
+    let repos = get(&extended, "/api/repositories")["repositories"].clone();
+    let flytekit = repos.as_array().unwrap().iter().find(|r| r["name"] == "flyteorg/flytekit").unwrap();
+    assert_eq!(flytekit["open_pull_requests"], 0);
+    assert_eq!(flytekit["stale_pull_requests"], 0);
+    // AI dashboard (30d) sees Codex via the Oct 9 PR even though the commit was Aug 1.
+    let ai_dash = get(&extended, "/api/ai-dashboard?days=30");
+    let codex = ai_dash["ai_top_contributors"].as_array().unwrap().iter().find(|r| r["provider"] == "Codex").unwrap();
+    assert_eq!(codex["pull_requests_with_ai"], 1);
+    assert_eq!(codex["commits_with_ai"], 0);
+    // Committer-only contributor with days=all sees their Aug 1 commit.
+    let committer = get(&extended, "/api/users/github/committer-only/history?days=all");
+    assert_eq!(committer["summary"]["commits_committed"], 1);
+    assert_eq!(committer["commits"].as_array().unwrap().len(), 1);
+    // contributor_detail filtered by repository only returns that repository in repository_activity.
+    let alice_filtered = get(&extended, "/api/users/github/alice?days=all&repository=github/flyteorg/flyte");
+    let act_repos: Vec<&str> =
+        alice_filtered["repository_activity"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(act_repos.iter().all(|id| *id == "github/flyteorg/flyte"), "{act_repos:?}");
+}

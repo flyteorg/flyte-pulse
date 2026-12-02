@@ -125,7 +125,10 @@ jobs:
           # Without a saved state, the sync starts empty and makes a full clone of every repository.
           args=(--state "${STATE:-data-branch/state}" --out data-branch/state --config-dir config --history-days "$HISTORY_DAYS"
             --summary-file "$GITHUB_STEP_SUMMARY")
-          for repository in $RESEED; do args+=(--reseed "$repository"); done
+          if [ -n "$RESEED" ]; then
+            read -ra reseed_repos <<< "$RESEED"
+            for repository in "${reseed_repos[@]}"; do args+=(--reseed "$repository"); done
+          fi
           if [ "$FULL_GIT" = "true" ]; then args+=(--full-git); fi
           ./target/release/pulse sync "${args[@]}"
           echo "STATE=data-branch/state" >> "$GITHUB_ENV"
