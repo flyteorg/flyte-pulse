@@ -400,11 +400,12 @@ fn code(value: &str) -> String {
     format!("`{}`", clean.replace('`', "'").replace('|', "\\|"))
 }
 
-/// Text placed in a Markdown table cell without breaking the row or creating `@`-mentions.
+/// Text placed in a Markdown table cell without breaking the row, rendering active
+/// Markdown/HTML/issue links, or creating `@`-mentions.
 fn cell(value: &str) -> String {
     let clean: String = value.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect();
     let clean = clean.trim();
-    if clean.contains('@') { code(clean) } else { clean.replace('|', "\\|") }
+    if clean.contains(['@', '#', '[', ']', '<', '>', '`']) { code(clean) } else { clean.replace('|', "\\|") }
 }
 
 /// Unknown accounts named like bots are reported, never reclassified or affiliated.

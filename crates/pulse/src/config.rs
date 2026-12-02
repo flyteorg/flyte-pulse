@@ -139,11 +139,17 @@ pub fn load_catalog(path: &Path) -> Result<Catalog> {
         let mut target_branches = Vec::new();
         for branch in &repository.target_branches {
             let branch_name = branch.name.trim();
-            if branch_name.is_empty()
-                || branch_name.starts_with('-')
+            let invalid_branch = branch_name.is_empty()
+                || branch_name.starts_with(['-', '/', '.'])
+                || branch_name.ends_with(['/', '.'])
                 || branch_name.contains("..")
-                || branch_name.chars().any(|c| c.is_whitespace() || c.is_control())
-            {
+                || branch_name.contains("//")
+                || branch_name.contains("@{")
+                || branch_name.split('/').any(|part| part.ends_with(".lock"))
+                || branch_name.chars().any(|c| {
+                    c.is_whitespace() || c.is_control() || matches!(c, ':' | '?' | '*' | '[' | '\\' | '^' | '~')
+                });
+            if invalid_branch {
                 bail!("repository {owner}/{name} has an invalid target branch name {branch_name:?}");
             }
             if !branch_names.insert(branch_name.to_string()) {
@@ -318,5 +324,21 @@ mod tests {
         assert_eq!(classify_github_account("dependabot[bot]", "Bot", &rules).0, "BOT");
         assert_eq!(classify_github_account("renovate[bot]", "", &rules).1, "BOT_LOGIN_HEURISTIC");
         assert_eq!(classify_github_account("octocat", "User", &rules).0, "HUMAN");
+    }
+
+    #[test]
+    fn rejects_invalid_target_branch_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repositories.yaml");
+        for bad in ["*", "main:other", "release.lock", "a//b", "v1@{0}", ".hidden", "trail/"] {
+            std::fs::write(
+                &path,
+                format!(
+                    "repositories:\n  - provider: GITHUB\n    host: github.com\n    owner: flyteorg\n    name: flyte\n    status: ACTIVE\n    target_branches:\n      - name: {bad:?}\n"
+                ),
+            )
+            .unwrap();
+            assert!(load_catalog(&path).is_err(), "expected {bad:?} to be rejected");
+        }
     }
 }

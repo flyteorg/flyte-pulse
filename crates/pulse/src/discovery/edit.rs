@@ -35,10 +35,10 @@ pub fn apply(discovery: &Discovery, config_dir: &Path, contributors: &[Contribut
     let mut affiliations = Lines::read(&affiliations_path)?;
 
     for mapping in &discovery.aliases {
-        companies.add_list_item(&mapping.company_id, "aliases", &scalar(&mapping.alias));
+        companies.add_list_item(&mapping.company_id, "aliases", &scalar(&mapping.alias))?;
     }
     for mapping in &discovery.domains {
-        companies.add_list_item(&mapping.company_id, "domains", &scalar(&mapping.domain));
+        companies.add_list_item(&mapping.company_id, "domains", &scalar(&mapping.domain))?;
     }
     for company in &discovery.companies {
         companies.append(&[
@@ -201,23 +201,24 @@ impl Lines {
     }
 
     /// Add `value` to the `key` list of a company (`aliases` or `domains`).
-    fn add_list_item(&mut self, company_id: &str, key: &str, value: &str) {
+    fn add_list_item(&mut self, company_id: &str, key: &str, value: &str) -> Result<()> {
         let Some(block) = self.blocks().into_iter().find(|b| self.field(*b, "id").as_deref() == Some(company_id))
         else {
-            return;
+            return Ok(());
         };
         match self.field_line(block, key) {
             Some(line) => {
                 let rest =
                     self.lines[line].trim_start().strip_prefix(&format!("{key}:")).map(str::trim).unwrap_or_default();
                 if rest.starts_with('[') {
-                    if let Ok(items) = serde_yaml_ng::from_str::<Vec<String>>(rest) {
-                        self.lines[line] = format!("  {key}:");
-                        let mut expanded: Vec<String> = items.iter().map(|i| format!("  - {}", scalar(i))).collect();
-                        expanded.push(format!("  - {value}"));
-                        self.lines.splice(line + 1..line + 1, expanded);
-                    }
-                    return;
+                    let items: Vec<String> = serde_yaml_ng::from_str(rest).with_context(|| {
+                        format!("cannot expand inline `{key}` list for company `{company_id}`: {rest}")
+                    })?;
+                    self.lines[line] = format!("  {key}:");
+                    let mut expanded: Vec<String> = items.iter().map(|i| format!("  - {}", scalar(i))).collect();
+                    expanded.push(format!("  - {value}"));
+                    self.lines.splice(line + 1..line + 1, expanded);
+                    return Ok(());
                 }
                 let mut insert = line + 1;
                 while insert < block.end && self.lines[insert].starts_with("  - ") {
@@ -230,6 +231,7 @@ impl Lines {
                 self.lines.insert(block.end + 1, format!("  - {value}"));
             }
         }
+        Ok(())
     }
 
     /// The entry of one contributor, matched by username or contributor ID.

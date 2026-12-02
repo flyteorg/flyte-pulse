@@ -508,8 +508,7 @@ fn contributor_journey() {
 }
 
 #[test]
-fn audit_regressions_covered() {
-    // 1. Branch-scoped new_human_contributors matches between repository_list and repository_detail.
+fn branch_scoped_new_contributors_match_across_list_and_detail() {
     let data = dataset();
     let repos = get(&data, "/api/repositories")["repositories"].clone();
     let v2_list = repos.as_array().unwrap().iter().find(|r| r["name"] == "flyteorg/flyte · v2").unwrap();
@@ -520,8 +519,11 @@ fn audit_regressions_covered() {
     assert_eq!(v2_detail["summary"]["new_human_contributors"], 2);
     assert_eq!(v1_list["summary"]["new_human_contributors"], 1, "only Bob contributed on master");
     assert_eq!(v1_detail["summary"]["new_human_contributors"], 1);
+}
 
-    // 2. Case-insensitive company routes and multi-branch repo-wide option.
+#[test]
+fn case_insensitive_company_and_ai_provider_routes() {
+    let data = dataset();
     let union = get(&data, "/api/companies/Union?days=all");
     assert_eq!(union["company"]["id"], "union");
     let options = union["repository_options"].as_array().unwrap();
@@ -529,12 +531,12 @@ fn audit_regressions_covered() {
         options.iter().any(|o| o["id"] == "github/flyteorg/flyte" && o["target_branch"] == ""),
         "multi-branch repo needs a repository-wide option for Overview links: {options:?}"
     );
-
-    // 3. Mixed-case provider URL resolves.
     let claude = get(&data, "/api/ai-contributors/provider%3AClaude?days=all");
     assert_eq!(claude["summary"]["commits_ai_coauthored"], 1);
+}
 
-    // 4. Undated fallback persists alongside an active dated independent period; curated independent has name.
+#[test]
+fn undated_fallback_persists_alongside_active_dated_period() {
     let config = tempfile::tempdir().unwrap();
     std::fs::write(
         config.path().join("companies.yaml"),
@@ -565,8 +567,10 @@ fn audit_regressions_covered() {
         .map(|e| (e["date"].as_str().unwrap(), e["title"].as_str().unwrap()))
         .collect();
     assert_eq!(aff_events, [("2026-10-01", "Contributing from Union"), ("2026-10-03", "Independent contributor")]);
+}
 
-    // 5. AI PR in range with an older commit is still attributed; bot open PRs excluded; committer-only days=all works.
+#[test]
+fn ai_pr_older_commit_bot_open_prs_and_committer_only_history() {
     let mut s = state();
     s.contributors.push(person("github:4", "committer-only", "Committer Only", "HUMAN"));
     s.pull_requests.push(PullRequest {

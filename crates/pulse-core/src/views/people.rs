@@ -315,7 +315,7 @@ impl View<'_> {
             }
             let model = &data.snapshot.ai_identities[identity as usize];
             let activity = models.entry(model.key.clone());
-            activity.describe(model);
+            activity.describe(model, true);
             if let Some(commit) = commit {
                 activity.commits.insert(commit);
                 activity.categories[role.index()].insert(commit);

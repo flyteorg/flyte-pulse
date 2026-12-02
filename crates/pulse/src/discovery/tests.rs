@@ -347,17 +347,17 @@ affiliations:
 }
 
 #[test]
-fn sanitizes_untrusted_org_metadata_and_edge_case_edits() {
+fn sanitizes_untrusted_org_metadata_in_reports() {
     // Untrusted website URLs with newlines or '@' are rejected.
     assert!(https_website("https://example.com/\n  maintainer: true").is_none());
     assert!(https_website("https://example.com/@victim").is_none());
     assert_eq!(https_website("https://example.com/about"), Some("https://example.com/about".into()));
 
-    // Discovery report never leaves '@' outside code spans even with hostile org names or newlines.
+    // Discovery report never leaves '@', issue refs, or Markdown links outside code spans.
     let mut discovery = Discovery::default();
     discovery.companies.push(NewCompany {
         id: "hostile".into(),
-        canonical_name: "Hostile @victim | Co\n@second".into(),
+        canonical_name: "Hostile @victim | Fixes #12 ![x](https://evil.example)\n@second".into(),
         website_url: "https://hostile.example".into(),
         alias: "@hostile".into(),
         domains: vec!["hostile.example".into()],
@@ -371,7 +371,12 @@ fn sanitizes_untrusted_org_metadata_and_edge_case_edits() {
     );
     let outside_code: String = report.split('`').step_by(2).collect();
     assert!(!outside_code.contains('@'), "untrusted '@' leaked outside code span:\n{report}");
+    assert!(!outside_code.contains("#12"), "untrusted issue ref leaked outside code span:\n{report}");
+    assert!(!outside_code.contains("![x]"), "untrusted image markdown leaked outside code span:\n{report}");
+}
 
+#[test]
+fn applies_edge_case_yaml_edits_and_rejects_unparseable_flow_lists() {
     // Inline flow lists (including trailing comments), contributor_id entries, numeric usernames,
     // same-day changes, and leaving with an undated fallback stay valid YAML.
     let dir = tempfile::tempdir().unwrap();
@@ -458,6 +463,21 @@ affiliations:
     assert_eq!(catalog.organization_company("lyft-oss"), Some("lyft"));
     assert_eq!(catalog.organization_company("unionai"), Some("union"));
 
+    // A multi-line inline flow list that cannot be expanded returns an error instead of dropping the item.
+    let bad = tempfile::tempdir().unwrap();
+    std::fs::write(
+        bad.path().join("companies.yaml"),
+        "companies:\n- id: lyft\n  canonical_name: Lyft\n  website_url: https://lyft.com\n  aliases: [\n    '@lyft'\n  ]\n",
+    )
+    .unwrap();
+    std::fs::write(bad.path().join("affiliations.yaml"), "affiliations: []\n").unwrap();
+    let mut bad_edits = Discovery::default();
+    bad_edits.aliases.push(AliasMapping { company_id: "lyft".into(), alias: "@lyft-oss".into(), logins: vec![] });
+    assert!(apply(&bad_edits, bad.path(), &[]).is_err());
+}
+
+#[test]
+fn reports_conflicting_org_names_and_skips_overlapping_same_run_periods() {
     // Distinct organizations with the same display name are reported instead of merged,
     // and earlier domain periods extending past a same-run change are skipped.
     let mut state = State::new();

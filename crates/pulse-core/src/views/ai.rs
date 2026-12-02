@@ -59,14 +59,14 @@ pub(super) struct Identity {
 
 impl Identity {
     /// Take the name, provider, and model from the first identity seen for the key,
-    /// and record the exact version this one names.
-    pub fn describe(&mut self, model: &AiIdentity) {
+    /// and optionally record the exact version this one names.
+    pub fn describe(&mut self, model: &AiIdentity, record_version: bool) {
         if self.name.is_empty() && self.provider.is_empty() {
             self.name = model.name.clone();
             self.provider = model.provider.clone();
             self.model = model.model.clone();
         }
-        if !model.version.is_empty() {
+        if record_version && !model.version.is_empty() {
             self.versions.insert(model.version.clone());
         }
     }
@@ -135,14 +135,7 @@ impl View<'_> {
                 model.key.clone()
             };
             let entry = activity.entry(key.clone());
-            if entry.name.is_empty() && entry.provider.is_empty() {
-                entry.name = model.name.clone();
-                entry.provider = model.provider.clone();
-                entry.model = model.model.clone();
-            }
-            if record_version && !model.version.is_empty() {
-                entry.versions.insert(model.version.clone());
-            }
+            entry.describe(model, record_version);
             if contributor != NONE {
                 entry.ids.insert(contributor);
                 let login = data.login(contributor);

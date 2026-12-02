@@ -52,6 +52,9 @@ pub(crate) fn unquote_yaml(raw: &str) -> String {
         return out;
     }
     if let Some(rest) = s.strip_prefix('"') {
+        if let Ok(decoded) = serde_yaml_ng::from_str::<String>(s) {
+            return decoded;
+        }
         let mut out = String::new();
         let mut chars = rest.chars();
         while let Some(c) = chars.next() {
@@ -218,6 +221,9 @@ affiliations:
             sort_companies(companies),
             "companies:\n- id: anthropic\n  aliases:\n  - '@anthropics'\n- id: union\n  canonical_name: Union\n"
         );
+        assert_eq!(unquote_yaml("\"Line 1\\nLine 2\" # note"), "Line 1\nLine 2");
+        assert_eq!(unquote_yaml("'2024-01-01' # note"), "2024-01-01");
+        assert_eq!(unquote_yaml("plain # note"), "plain");
     }
 
     #[test]
