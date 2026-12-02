@@ -84,7 +84,10 @@ pub fn corporate_domain(email: &str) -> String {
                 && !label.ends_with('-')
                 && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
-        && domain.rsplit('.').next().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
+        && domain.rsplit('.').next().is_some_and(|tld| {
+            (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (tld.len() > 4 && tld.starts_with("xn--"))
+        });
     if local.is_empty() || free || noreply || placeholder || !valid_domain {
         return String::new();
     }
@@ -379,10 +382,11 @@ mod tests {
         assert_eq!(renamed_back.profile_company_history.len(), 1);
         assert_eq!(renamed_back.profile_company_history[0].company, "Acme");
 
-        // Malformed email domains are rejected.
+        // Malformed email domains are rejected; IDN punycode TLDs are preserved.
         assert_eq!(corporate_domain("a@1.2"), "");
         assert_eq!(corporate_domain("a@foo: bar.com"), "");
         assert_eq!(corporate_domain("a@-bad.com"), "");
+        assert_eq!(corporate_domain("a@corp.xn--p1ai"), "corp.xn--p1ai");
     }
 
     #[test]

@@ -140,12 +140,13 @@ pub fn load_catalog(path: &Path) -> Result<Catalog> {
         for branch in &repository.target_branches {
             let branch_name = branch.name.trim();
             let invalid_branch = branch_name.is_empty()
-                || branch_name.starts_with(['-', '/', '.'])
+                || branch_name == "@"
+                || branch_name.starts_with(['-', '/'])
                 || branch_name.ends_with(['/', '.'])
                 || branch_name.contains("..")
                 || branch_name.contains("//")
                 || branch_name.contains("@{")
-                || branch_name.split('/').any(|part| part.ends_with(".lock"))
+                || branch_name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock"))
                 || branch_name.chars().any(|c| {
                     c.is_whitespace() || c.is_control() || matches!(c, ':' | '?' | '*' | '[' | '\\' | '^' | '~')
                 });
@@ -330,7 +331,7 @@ mod tests {
     fn rejects_invalid_target_branch_names() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("repositories.yaml");
-        for bad in ["*", "main:other", "release.lock", "a//b", "v1@{0}", ".hidden", "trail/"] {
+        for bad in ["*", "main:other", "release.lock", "a//b", "v1@{0}", ".hidden", "release/.hidden", "@", "trail/"] {
             std::fs::write(
                 &path,
                 format!(
