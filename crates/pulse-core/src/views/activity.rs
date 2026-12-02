@@ -495,9 +495,10 @@ impl View<'_> {
         let mut shown: Vec<u32> = closed_or_merged.into_iter().take(50).collect();
         shown
             .extend((0..data.snapshot.pull_requests.len() as u32).filter(|&i| in_scope(i) && pr_at(i).state == "open"));
-        shown.sort_unstable();
-        shown.dedup();
-        shown.sort_by_key(|&i| Reverse((pr_at(i).updated_at.or(pr_at(i).created_at), pr_at(i).number)));
+        shown.sort_by_key(|&i| {
+            let pr = pr_at(i);
+            Reverse((pr.updated_at.or(pr.merged_at).or(pr.created_at), pr.number))
+        });
         let pull_requests: Vec<Value> = shown.into_iter().map(|i| data.pull_request_view(i, self.today)).collect();
         let selected_label = repo
             .target_branches

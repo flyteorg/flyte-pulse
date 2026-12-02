@@ -16,7 +16,14 @@ fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(content.as_bytes())?;
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error).with_context(|| format!("cannot write {}", path.display()))?;
+    let file = temp.persist(path).map_err(|e| e.error).with_context(|| format!("cannot write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
     Ok(())
 }
 
@@ -200,14 +207,10 @@ impl Lines {
             return;
         };
         match self.field_line(block, key) {
-            Some(line) if self.lines[line].trim_end().ends_with("[]") => {
-                self.lines[line] = format!("  {key}:");
-                self.lines.insert(line + 1, format!("  - {value}"));
-            }
             Some(line) => {
                 let rest =
                     self.lines[line].trim_start().strip_prefix(&format!("{key}:")).map(str::trim).unwrap_or_default();
-                if rest.starts_with('[') && rest.ends_with(']') {
+                if rest.starts_with('[') {
                     if let Ok(items) = serde_yaml_ng::from_str::<Vec<String>>(rest) {
                         self.lines[line] = format!("  {key}:");
                         let mut expanded: Vec<String> = items.iter().map(|i| format!("  - {}", scalar(i))).collect();
@@ -329,12 +332,20 @@ impl Lines {
             .max()
             .unwrap_or_default();
 
+        let set_company = |lines: &mut [String], line: usize, company: &str| {
+            let prefix = if lines[line].starts_with("  - ") { "  - " } else { "    " };
+            lines[line] = format!("{prefix}company: {company}");
+        };
+
         if let Some(period) = open {
             if self.period_field(period, "from").as_deref() == Some(change.date.as_str()) {
                 // Same-day change: update the open period in place instead of creating a zero-length period.
                 if !change.to.is_empty() {
                     let line = self.period_field_line(period, "company").unwrap_or(period.start);
-                    self.lines[line] = format!("  - company: {}", change.to);
+                    set_company(&mut self.lines, line, &change.to);
+                } else if has_undated {
+                    let line = self.period_field_line(period, "company").unwrap_or(period.start);
+                    set_company(&mut self.lines, line, "independent");
                 } else if periods.len() == 1 {
                     self.lines.drain(block.start..block.end);
                 } else {
@@ -366,7 +377,7 @@ impl Lines {
         match (current, change.to.is_empty()) {
             (Some(period), false) => {
                 let line = self.period_field_line(period, "company").unwrap_or(period.start);
-                self.lines[line] = format!("  - company: {}", change.to);
+                set_company(&mut self.lines, line, &change.to);
                 self.lines.insert(period.end, format!("    from: '{}'", change.date));
             }
             (Some(period), true) => {
@@ -381,6 +392,11 @@ impl Lines {
                 change.login.clone(),
                 change.contributor_id.clone(),
                 open_period(&change.to, &change.date),
+            )),
+            (None, true) if has_undated => appended.push((
+                change.login.clone(),
+                change.contributor_id.clone(),
+                open_period("independent", &change.date),
             )),
             (None, true) => {}
         }

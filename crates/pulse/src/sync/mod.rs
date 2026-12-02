@@ -1088,10 +1088,11 @@ fn refresh_profiles(state: &mut State, github: &mut GitHub, now: Ts) -> Result<u
         .iter()
         .enumerate()
         .filter(|(_, c)| {
+            let last_attempt = c.profile_observed_at.max(c.profile_checked_at);
             !c.identity_kind.eq_ignore_ascii_case("BOT")
                 && valid_login(c.login.trim())
-                && (!c.profile_name_checked
-                    || c.profile_observed_at.is_none_or(|t| now.0 - t.0 >= PROFILE_REFRESH_SECONDS))
+                && ((!c.profile_name_checked && c.profile_checked_at.is_none())
+                    || last_attempt.is_none_or(|t| now.0 - t.0 >= PROFILE_REFRESH_SECONDS))
         })
         .map(|(i, c)| (i, c.login.trim().to_string()))
         .collect();
@@ -1105,14 +1106,12 @@ fn refresh_profiles(state: &mut State, github: &mut GitHub, now: Ts) -> Result<u
     for (position, login) in due {
         let row = &mut state.contributors[position];
         let Some(Some(profile)) = profiles.get(&login) else {
-            row.profile_observed_at = Some(now);
-            row.profile_name_checked = true;
+            row.profile_checked_at = Some(now);
             continue;
         };
         // A login can move to a different account; never mix two identities.
         if !row.provider_user_id.is_empty() && row.provider_user_id != profile.database_id.to_string() {
-            row.profile_observed_at = Some(now);
-            row.profile_name_checked = true;
+            row.profile_checked_at = Some(now);
             continue;
         }
         apply_profile(row, profile, now);

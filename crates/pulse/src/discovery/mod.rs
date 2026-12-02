@@ -633,6 +633,13 @@ pub fn discover(
                 if let Some(company) = known_company(catalog, &org) {
                     domain_proposals.insert(domain.to_string(), company.clone());
                     discovery.domains.push(DomainMapping { company_id: company, domain: domain.to_string(), evidence });
+                } else if let Some(company) =
+                    discovery.companies.iter_mut().find(|c| c.alias.eq_ignore_ascii_case(&format!("@{}", org.login)))
+                {
+                    if !company.domains.iter().any(|d| d == domain) {
+                        company.domains.push(domain.to_string());
+                    }
+                    domain_proposals.insert(domain.to_string(), company.id.clone());
                 } else if let Some(website_url) = https_website(&org.website_url) {
                     let company =
                         new_company(&org, website_url, vec![domain.to_string()], Vec::new(), evidence, &mut taken);
@@ -678,14 +685,10 @@ pub fn discover(
             continue;
         }
         let proposed = organization.as_ref().and_then(|org| {
-            let org_name = if org.name.trim().is_empty() { org.login.as_str() } else { org.name.trim() };
             discovery
                 .companies
                 .iter()
-                .find(|c| {
-                    c.alias.eq_ignore_ascii_case(&format!("@{}", org.login))
-                        || normalize_company(&c.canonical_name) == normalize_company(org_name)
-                })
+                .find(|c| c.alias.eq_ignore_ascii_case(&format!("@{}", org.login)))
                 .map(|c| c.id.clone())
         });
         if let Some(id) = proposed {
@@ -693,6 +696,26 @@ pub fn discover(
             if let Some(company) = discovery.companies.iter_mut().find(|c| c.id == id) {
                 company.logins.extend(users);
             }
+            continue;
+        }
+        let name_collision = organization.as_ref().and_then(|org| {
+            let org_name = if org.name.trim().is_empty() { org.login.as_str() } else { org.name.trim() };
+            discovery
+                .companies
+                .iter()
+                .find(|c| normalize_company(&c.canonical_name) == normalize_company(org_name))
+                .map(|c| c.canonical_name.clone())
+        });
+        if let Some(existing_name) = name_collision {
+            discovery.review.push(ReviewItem {
+                kind: "Conflicting organization name",
+                subject: code(&format!("@{login}")),
+                detail: format!(
+                    "shares name {} with another proposed organization; named by {}",
+                    cell(&existing_name),
+                    github_links(&users)
+                ),
+            });
             continue;
         }
         match organization.as_ref().and_then(|o| https_website(&o.website_url).map(|url| (o, url))) {
@@ -785,7 +808,7 @@ pub fn discover(
 
         let undated = catalog.current.get(id);
         let periods = catalog.periods.get(id).cloned().unwrap_or_default();
-        let mut changed = false;
+        let mut change_date: Option<String> = None;
         if undated.is_none() && periods.is_empty() {
             // Without credited activity an affiliation would credit nothing.
             if let Some((company, evidence)) = &signal
@@ -848,10 +871,12 @@ pub fn discover(
                             code(&last.company)
                         ),
                     });
-                    changed = true;
+                    change_date = Some(since);
                 }
             }
-            if !changed && let [.., previous, last] = contributor.organization_history.as_slice() {
+            if change_date.is_none()
+                && let [.., previous, last] = contributor.organization_history.as_slice()
+            {
                 let companies = |orgs: &[String]| -> BTreeSet<String> {
                     orgs.iter()
                         .filter(|o| !ignore.organizations.contains(*o))
@@ -892,33 +917,34 @@ pub fn discover(
                             format_orgs(&last.organizations)
                         ),
                     });
-                    changed = true;
+                    change_date = Some(since);
                 }
             }
-            if !changed
+            if change_date.is_none()
                 && let Some((company, run)) = latest_domain
                 && *company != effective
             {
                 let previous_last = mapped_runs.iter().filter(|(c, _)| *c == effective).map(|(_, r)| r.last).max();
                 if previous_last.is_some_and(|last| last <= run.first + DOMAIN_OVERLAP_DAYS * SECONDS_PER_DAY) {
+                    let since = date(run.first);
                     discovery.changes.push(Change {
                         login: contributor.login.clone(),
                         contributor_id: id.to_string(),
                         from: effective.clone(),
                         to: company.clone(),
-                        date: date(run.first),
+                        date: since.clone(),
                         first_activity: first_activity.clone(),
                         last_activity: last_activity.clone(),
                         evidence: format!("{}: {}", profile_link(contributor), domain_evidence(run)),
                     });
-                    changed = true;
+                    change_date = Some(since);
                 }
             }
             // A conflict matters only while the current affiliation covers activity: when
             // the latest activity falls under another period, nothing is credited by it.
             let current_has_activity = !last_activity.is_empty()
                 && catalog.effective(id, &last_activity).map_or("", |a| a.company_id.as_str()) == effective;
-            if !changed
+            if change_date.is_none()
                 && current_has_activity
                 && let Some((company, evidence)) = &signal
                 && *company != effective
@@ -966,7 +992,9 @@ pub fn discover(
                     let overlaps = periods.iter().any(|p| {
                         p.valid_from < valid_until && (p.valid_until.is_empty() || valid_from < p.valid_until)
                     });
-                    if covered || overlaps {
+                    let overlaps_change =
+                        change_date.as_deref().is_some_and(|d| !d.is_empty() && valid_until.as_str() > d);
+                    if covered || overlaps || overlaps_change {
                         continue;
                     }
                     if index == merged.len() - 2 {
@@ -997,7 +1025,7 @@ pub fn discover(
                     discovery.affiliations.iter_mut().find(|a| a.login == contributor.login && a.company_id == *latest);
                 if let Some(affiliation) = proposed {
                     affiliation.valid_from = Some(valid_from);
-                } else if !changed
+                } else if change_date.is_none()
                     && undated.is_some_and(|a| a.company_id == *latest)
                     && periods.iter().all(|p| !p.valid_until.is_empty() && p.valid_until <= valid_from)
                 {

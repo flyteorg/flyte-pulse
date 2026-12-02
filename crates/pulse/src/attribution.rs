@@ -180,11 +180,8 @@ pub fn trailer_person(value: &str) -> String {
     match PERSON.captures(value) {
         Some(captures) => {
             let name = captures[1].trim();
-            if name.is_empty() {
-                captures[2].split('@').next().unwrap_or_default().to_string()
-            } else {
-                SPACES.replace_all(&EMAIL.replace_all(name, ""), " ").trim().to_string()
-            }
+            let cleaned = SPACES.replace_all(&EMAIL.replace_all(name, ""), " ").trim().to_string();
+            if cleaned.is_empty() { captures[2].split('@').next().unwrap_or_default().to_string() } else { cleaned }
         }
         None => {
             let without_brackets = ANGLE_BRACKETS.replace_all(value, " ");
@@ -402,6 +399,7 @@ mod tests {
         assert_eq!(trailer_person("Claude claude@anthropic.com"), "Claude");
         assert_eq!(trailer_person("Claude <user@example.com> (Opus 4)"), "Claude (Opus 4)");
         assert_eq!(trailer_person("only@example.com"), "only");
+        assert_eq!(trailer_person("bob@example.com <bob@example.com>"), "bob");
         assert_eq!(commit_subject("\nMail me@example.com now\nCo-authored-by: x"), "Mail [email] now");
     }
 

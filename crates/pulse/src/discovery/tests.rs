@@ -372,7 +372,8 @@ fn sanitizes_untrusted_org_metadata_and_edge_case_edits() {
     let outside_code: String = report.split('`').step_by(2).collect();
     assert!(!outside_code.contains('@'), "untrusted '@' leaked outside code span:\n{report}");
 
-    // Inline flow lists, contributor_id entries, numeric usernames, and same-day changes stay valid YAML.
+    // Inline flow lists (including trailing comments), contributor_id entries, numeric usernames,
+    // same-day changes, and leaving with an undated fallback stay valid YAML.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("companies.yaml"),
@@ -381,11 +382,11 @@ companies:
 - id: lyft
   canonical_name: Lyft
   website_url: https://lyft.com
-  aliases: ['@lyft']
+  aliases: ['@lyft'] # inline comment
 - id: union
   canonical_name: Union
   website_url: https://union.ai
-  aliases: []
+  aliases: [] # none yet
 ",
     )
     .unwrap();
@@ -395,14 +396,21 @@ companies:
 affiliations:
 - contributor_id: github:42
   companies:
+  - from: '2026-03-08'
+    company: lyft
+- username: leaver
+  companies:
   - company: lyft
-    from: '2026-03-08'
+  - company: union
+    from: '2026-01-01'
 ",
     )
     .unwrap();
-    let contributors = vec![person("github:42", "renamed", ""), person("github:99", "12345", "")];
+    let contributors =
+        vec![person("github:42", "renamed", ""), person("github:99", "12345", ""), person("github:77", "leaver", "")];
     let mut edits = Discovery::default();
     edits.aliases.push(AliasMapping { company_id: "lyft".into(), alias: "@lyft-oss".into(), logins: vec![] });
+    edits.aliases.push(AliasMapping { company_id: "union".into(), alias: "@unionai".into(), logins: vec![] });
     edits.changes.push(Change {
         login: "renamed".into(),
         contributor_id: "github:42".into(),
@@ -410,6 +418,16 @@ affiliations:
         to: "union".into(),
         date: "2026-03-08".into(),
         first_activity: "2026-03-01".into(),
+        last_activity: "2026-03-10".into(),
+        evidence: String::new(),
+    });
+    edits.changes.push(Change {
+        login: "leaver".into(),
+        contributor_id: "github:77".into(),
+        from: "union".into(),
+        to: String::new(),
+        date: "2026-03-01".into(),
+        first_activity: "2025-01-01".into(),
         last_activity: "2026-03-10".into(),
         evidence: String::new(),
     });
@@ -434,5 +452,115 @@ affiliations:
     assert_eq!(catalog.historical("github:42", "2025-06-01"), "lyft");
     assert_eq!(catalog.historical("github:42", "2026-03-08"), "union");
     assert_eq!(catalog.historical("github:99", "2026-01-01"), "union");
+    assert_eq!(catalog.historical("github:77", "2025-12-01"), "lyft");
+    assert_eq!(catalog.historical("github:77", "2026-02-01"), "union");
+    assert_eq!(catalog.historical("github:77", "2026-03-01"), "");
     assert_eq!(catalog.organization_company("lyft-oss"), Some("lyft"));
+    assert_eq!(catalog.organization_company("unionai"), Some("union"));
+
+    // Distinct organizations with the same display name are reported instead of merged,
+    // and earlier domain periods extending past a same-run change are skipped.
+    let mut state = State::new();
+    let mut alice = person("github:1", "alice", "Union");
+    alice.profile_company_history = vec![
+        CompanyObservation {
+            company: "Lyft".into(),
+            observed_at: ts("2025-01-01T00:00:00Z"),
+            last_observed_at: ts("2025-06-01T00:00:00Z"),
+        },
+        CompanyObservation {
+            company: "Union".into(),
+            observed_at: ts("2025-06-15T00:00:00Z"),
+            last_observed_at: ts("2026-03-10T00:00:00Z"),
+        },
+    ];
+    let bob = person("github:2", "bob", "@acme-oss");
+    let carol = person("github:3", "carol", "@acme-ai");
+    state.contributors = vec![alice, bob, carol];
+    state.pull_requests = vec![
+        PullRequest {
+            repository_id: "r".into(),
+            provider_id: "1".into(),
+            author_contributor_id: "github:1".into(),
+            created_at: ts("2026-03-10T00:00:00Z"),
+            ..PullRequest::default()
+        },
+        PullRequest {
+            repository_id: "r".into(),
+            provider_id: "2".into(),
+            author_contributor_id: "github:2".into(),
+            created_at: ts("2026-03-10T00:00:00Z"),
+            ..PullRequest::default()
+        },
+        PullRequest {
+            repository_id: "r".into(),
+            provider_id: "3".into(),
+            author_contributor_id: "github:3".into(),
+            created_at: ts("2026-03-10T00:00:00Z"),
+            ..PullRequest::default()
+        },
+    ];
+    state.commits = vec![
+        commit('a', "github:1", "2025-01-10T00:00:00Z", "lyft.com"),
+        commit('b', "github:1", "2025-08-01T00:00:00Z", "lyft.com"),
+        commit('c', "github:1", "2025-08-15T00:00:00Z", "union.ai"),
+    ];
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("companies.yaml"),
+        "\
+companies:
+- id: lyft
+  canonical_name: Lyft
+  website_url: https://lyft.com
+  aliases: []
+  domains:
+  - lyft.com
+- id: union
+  canonical_name: Union
+  website_url: https://union.ai
+  aliases: []
+  domains:
+  - union.ai
+",
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.path().join("affiliations.yaml"),
+        "\
+affiliations:
+- username: alice
+  companies:
+  - company: lyft
+",
+    )
+    .unwrap();
+    let base_catalog = load_company_catalog(cfg.path(), &state.contributors).unwrap();
+    let orgs = HashMap::from([
+        (
+            "acme-oss".into(),
+            Some(Organization {
+                login: "acme-oss".into(),
+                name: "Acme".into(),
+                website_url: "https://acme.org".into(),
+            }),
+        ),
+        (
+            "acme-ai".into(),
+            Some(Organization { login: "acme-ai".into(), name: "Acme".into(), website_url: "https://acme.ai".into() }),
+        ),
+    ]);
+    let found = discover(&state, &base_catalog, &Ignore::default(), parse_date("2026-03-20").unwrap(), &orgs);
+    assert_eq!(found.companies.len(), 1);
+    assert!(
+        found.review.iter().any(|r| r.kind == "Conflicting organization name"),
+        "expected conflicting org name review item: {:?}",
+        found.review
+    );
+    assert!(
+        found.periods.is_empty(),
+        "earlier period overlapping same-run change must be skipped: {:?}",
+        found.periods
+    );
+    apply(&found, cfg.path(), &state.contributors).unwrap();
 }
