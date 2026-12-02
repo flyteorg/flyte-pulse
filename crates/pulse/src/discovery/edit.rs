@@ -1,6 +1,7 @@
 //! Line-based edits of companies.yaml and affiliations.yaml. Editing lines instead
 //! of re-serializing keeps the reviewed files' comments and layout intact.
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 
@@ -94,15 +95,34 @@ pub fn apply(discovery: &Discovery, config_dir: &Path, contributors: &[Contribut
     Ok(())
 }
 
+fn needs_double_quote(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}')
+}
+
 /// A string as a YAML scalar: plain, like hand-written entries, unless YAML would
 /// read it differently (as a boolean, null, or number, or because of indicator
 /// characters or surrounding spaces); then single-quoted (or double-quoted with
-/// escapes if it contains control or YAML line-break characters, so entries stay
-/// single-line).
+/// escapes if it contains control, non-printable, or YAML line-break characters,
+/// so entries stay single-line and valid YAML).
 fn scalar(value: &str) -> String {
-    if value.chars().any(|c| c.is_control() || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')) {
-        let encoded = serde_json::to_string(value).unwrap_or_else(|_| "''".to_string());
-        return encoded.replace('\u{85}', "\\u0085").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+    if value.chars().any(needs_double_quote) {
+        let mut out = String::with_capacity(value.len() + 2);
+        out.push('"');
+        for c in value.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if needs_double_quote(c) => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        return out;
     }
     let plain = !value.is_empty()
         && value.trim() == value
@@ -441,6 +461,9 @@ mod tests {
             ("Acme\u{2028}  maintainer: true", "\"Acme\\u2028  maintainer: true\""),
             ("Acme\u{2029}x", "\"Acme\\u2029x\""),
             ("Acme\u{85}x", "\"Acme\\u0085x\""),
+            ("Acme\u{7f}Labs", "\"Acme\\u007fLabs\""),
+            ("Acme\u{9b}Labs", "\"Acme\\u009bLabs\""),
+            ("Acme\u{fffe}Labs", "\"Acme\\ufffeLabs\""),
         ];
         for (value, expected) in quoted {
             assert_eq!(scalar(value), expected);

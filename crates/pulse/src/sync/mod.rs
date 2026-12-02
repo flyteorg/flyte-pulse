@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use pulse_core::state::{Commit, EmailIdentity, PullRequest, PullRequestCommit, PullRequestReview, Repository, State};
+use pulse_core::state::{
+    Commit, Contributor, EmailIdentity, PullRequest, PullRequestCommit, PullRequestReview, Repository, State,
+};
 use pulse_core::time::{Ts, format_timestamp, parse_timestamp};
 
 use crate::config::{Catalog, RepositorySpec, apply_identity_rules, bot_email, bot_name, load_catalog, mark_bot};
@@ -1081,19 +1083,21 @@ fn valid_login(login: &str) -> bool {
     !login.is_empty() && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+fn profile_refresh_due(c: &Contributor, now: Ts) -> bool {
+    let last_attempt = c.profile_observed_at.max(c.profile_checked_at);
+    !c.identity_kind.eq_ignore_ascii_case("BOT")
+        && valid_login(c.login.trim())
+        && ((!c.profile_name_checked && c.profile_checked_at.is_none())
+            || last_attempt.is_none_or(|t| now.0 - t.0 >= PROFILE_REFRESH_SECONDS))
+}
+
 /// Refresh public profiles that were never checked or are older than 7 days.
 fn refresh_profiles(state: &mut State, github: &mut GitHub, now: Ts) -> Result<usize> {
     let due: Vec<(usize, String)> = state
         .contributors
         .iter()
         .enumerate()
-        .filter(|(_, c)| {
-            let last_attempt = c.profile_observed_at.max(c.profile_checked_at);
-            !c.identity_kind.eq_ignore_ascii_case("BOT")
-                && valid_login(c.login.trim())
-                && ((!c.profile_name_checked && c.profile_checked_at.is_none())
-                    || last_attempt.is_none_or(|t| now.0 - t.0 >= PROFILE_REFRESH_SECONDS))
-        })
+        .filter(|(_, c)| profile_refresh_due(c, now))
         .map(|(i, c)| (i, c.login.trim().to_string()))
         .collect();
     if due.is_empty() {
@@ -1118,4 +1122,41 @@ fn refresh_profiles(state: &mut State, github: &mut GitHub, now: Ts) -> Result<u
         updated += 1;
     }
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_refresh_respects_bots_and_throttle() {
+        let now = Ts(100 * DAY);
+        let base = Contributor { login: "alice".into(), identity_kind: "HUMAN".into(), ..Contributor::default() };
+
+        // Never-checked human is due immediately.
+        assert!(profile_refresh_due(&base, now));
+
+        // Bot accounts are skipped even when never checked.
+        let bot = Contributor { identity_kind: "BOT".into(), ..base.clone() };
+        assert!(!profile_refresh_due(&bot, now));
+
+        // After a failed lookup, retry waits 7 days.
+        let recent_fail = Contributor { profile_checked_at: Some(Ts(now.0 - DAY)), ..base.clone() };
+        assert!(!profile_refresh_due(&recent_fail, now));
+        let old_fail = Contributor { profile_checked_at: Some(Ts(now.0 - PROFILE_REFRESH_SECONDS)), ..base.clone() };
+        assert!(profile_refresh_due(&old_fail, now));
+
+        // Observed profiles refresh after 7 days unless throttled by a recent failed retry.
+        let recent_ok =
+            Contributor { profile_name_checked: true, profile_observed_at: Some(Ts(now.0 - DAY)), ..base.clone() };
+        assert!(!profile_refresh_due(&recent_ok, now));
+        let stale_ok = Contributor {
+            profile_name_checked: true,
+            profile_observed_at: Some(Ts(now.0 - PROFILE_REFRESH_SECONDS)),
+            ..base.clone()
+        };
+        assert!(profile_refresh_due(&stale_ok, now));
+        let stale_ok_recent_fail = Contributor { profile_checked_at: Some(Ts(now.0 - DAY)), ..stale_ok };
+        assert!(!profile_refresh_due(&stale_ok_recent_fail, now));
+    }
 }
