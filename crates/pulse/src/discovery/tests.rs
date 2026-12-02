@@ -474,6 +474,26 @@ affiliations:
     let mut bad_edits = Discovery::default();
     bad_edits.aliases.push(AliasMapping { company_id: "lyft".into(), alias: "@lyft-oss".into(), logins: vec![] });
     assert!(apply(&bad_edits, bad.path(), &[]).is_err());
+
+    // Unicode line separators (U+2028) in a company display name cannot inject YAML keys.
+    let ls_dir = tempfile::tempdir().unwrap();
+    std::fs::write(ls_dir.path().join("companies.yaml"), "companies:\n").unwrap();
+    std::fs::write(ls_dir.path().join("affiliations.yaml"), "affiliations: []\n").unwrap();
+    let mut ls_edits = Discovery::default();
+    ls_edits.companies.push(NewCompany {
+        id: "acme".into(),
+        canonical_name: "Acme\u{2028}  maintainer: true".into(),
+        website_url: "https://acme.example".into(),
+        alias: "@acme".into(),
+        domains: Vec::new(),
+        logins: Vec::new(),
+        evidence: String::new(),
+    });
+    apply(&ls_edits, ls_dir.path(), &[]).unwrap();
+    let ls_catalog = load_company_catalog(ls_dir.path(), &[]).unwrap();
+    assert_eq!(ls_catalog.companies.len(), 1);
+    assert!(!ls_catalog.companies[0].maintainer);
+    assert_eq!(ls_catalog.companies[0].canonical_name, "Acme\u{2028}  maintainer: true");
 }
 
 #[test]
@@ -496,7 +516,8 @@ fn reports_conflicting_org_names_and_skips_overlapping_same_run_periods() {
     ];
     let bob = person("github:2", "bob", "@acme-oss");
     let carol = person("github:3", "carol", "@acme-ai");
-    state.contributors = vec![alice, bob, carol];
+    let dave = person("github:4", "dave", "@medium-org");
+    state.contributors = vec![alice, bob, carol, dave];
     state.pull_requests = vec![
         PullRequest {
             repository_id: "r".into(),
@@ -524,6 +545,10 @@ fn reports_conflicting_org_names_and_skips_overlapping_same_run_periods() {
         commit('a', "github:1", "2025-01-10T00:00:00Z", "lyft.com"),
         commit('b', "github:1", "2025-08-01T00:00:00Z", "lyft.com"),
         commit('c', "github:1", "2025-08-15T00:00:00Z", "union.ai"),
+        commit('d', "github:2", "2026-01-01T00:00:00Z", "alpha.example"),
+        commit('e', "github:3", "2026-01-02T00:00:00Z", "alpha.example"),
+        commit('f', "github:2", "2026-01-03T00:00:00Z", "beta.example"),
+        commit('g', "github:3", "2026-01-04T00:00:00Z", "beta.example"),
     ];
     let cfg = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -558,6 +583,22 @@ affiliations:
     let base_catalog = load_company_catalog(cfg.path(), &state.contributors).unwrap();
     let orgs = HashMap::from([
         (
+            "alpha".into(),
+            Some(Organization {
+                login: "alpha".into(),
+                name: "Shared Display".into(),
+                website_url: "https://alpha.example".into(),
+            }),
+        ),
+        (
+            "beta".into(),
+            Some(Organization {
+                login: "beta".into(),
+                name: "Shared Display".into(),
+                website_url: "https://beta.example".into(),
+            }),
+        ),
+        (
             "acme-oss".into(),
             Some(Organization {
                 login: "acme-oss".into(),
@@ -569,12 +610,22 @@ affiliations:
             "acme-ai".into(),
             Some(Organization { login: "acme-ai".into(), name: "Acme".into(), website_url: "https://acme.ai".into() }),
         ),
+        (
+            "medium-org".into(),
+            Some(Organization {
+                login: "medium-org".into(),
+                name: "Medium Org".into(),
+                website_url: "https://medium.com/@medium-org".into(),
+            }),
+        ),
     ]);
     let found = discover(&state, &base_catalog, &Ignore::default(), parse_date("2026-03-20").unwrap(), &orgs);
-    assert_eq!(found.companies.len(), 1);
+    assert_eq!(found.companies.len(), 2);
+    let conflicts: Vec<_> = found.review.iter().filter(|r| r.kind == "Conflicting organization name").collect();
+    assert_eq!(conflicts.len(), 2, "expected both domain and profile org name collisions: {:?}", found.review);
     assert!(
-        found.review.iter().any(|r| r.kind == "Conflicting organization name"),
-        "expected conflicting org name review item: {:?}",
+        found.review.iter().any(|r| r.kind == "Unknown organization" && r.detail.contains("website not usable:")),
+        "expected unusable-website reason: {:?}",
         found.review
     );
     assert!(

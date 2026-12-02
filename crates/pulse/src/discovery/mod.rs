@@ -396,14 +396,20 @@ fn github_links(logins: &[String]) -> String {
 
 /// Free-form text, such as a profile company, as a code span inside a table cell.
 fn code(value: &str) -> String {
-    let clean: String = value.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect();
+    let clean: String = value
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .collect();
     format!("`{}`", clean.replace('`', "'").replace('|', "\\|"))
 }
 
 /// Text placed in a Markdown table cell without breaking the row, rendering active
 /// Markdown/HTML/issue links, or creating `@`-mentions.
 fn cell(value: &str) -> String {
-    let clean: String = value.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect();
+    let clean: String = value
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .collect();
     let clean = clean.trim();
     if clean.contains(['@', '#', '[', ']', '<', '>', '`']) { code(clean) } else { clean.replace('|', "\\|") }
 }
@@ -487,16 +493,23 @@ fn new_company(
 ) -> NewCompany {
     let id = company_id(&org.login, taken);
     taken.insert(id.clone());
-    let name = org.name.trim();
+    let name: String = org.name.split_whitespace().collect::<Vec<_>>().join(" ");
     NewCompany {
         id,
-        canonical_name: if name.is_empty() { org.login.clone() } else { name.to_string() },
+        canonical_name: if name.is_empty() { org.login.clone() } else { name },
         website_url,
         alias: format!("@{}", org.login),
         domains,
         logins,
         evidence,
     }
+}
+
+/// Whether `org`'s display name collides with a company already proposed in this run.
+fn proposed_name_collision<'a>(companies: &'a [NewCompany], org: &Organization) -> Option<&'a str> {
+    let org_name = if org.name.trim().is_empty() { org.login.as_str() } else { org.name.trim() };
+    let normalized = normalize_company(org_name);
+    companies.iter().find(|c| normalize_company(&c.canonical_name) == normalized).map(|c| c.canonical_name.as_str())
 }
 
 /// The single organization handle in a profile company field, ignoring listed
@@ -641,6 +654,16 @@ pub fn discover(
                         company.domains.push(domain.to_string());
                     }
                     domain_proposals.insert(domain.to_string(), company.id.clone());
+                } else if let Some(existing_name) = proposed_name_collision(&discovery.companies, &org) {
+                    discovery.review.push(ReviewItem {
+                        kind: "Conflicting organization name",
+                        subject: code(&format!("@{}", org.login)),
+                        detail: format!(
+                            "shares name {} with another proposed organization; domain {} ({summary})",
+                            cell(existing_name),
+                            code(domain)
+                        ),
+                    });
                 } else if let Some(website_url) = https_website(&org.website_url) {
                     let company =
                         new_company(&org, website_url, vec![domain.to_string()], Vec::new(), evidence, &mut taken);
@@ -699,14 +722,9 @@ pub fn discover(
             }
             continue;
         }
-        let name_collision = organization.as_ref().and_then(|org| {
-            let org_name = if org.name.trim().is_empty() { org.login.as_str() } else { org.name.trim() };
-            discovery
-                .companies
-                .iter()
-                .find(|c| normalize_company(&c.canonical_name) == normalize_company(org_name))
-                .map(|c| c.canonical_name.clone())
-        });
+        let name_collision = organization
+            .as_ref()
+            .and_then(|org| proposed_name_collision(&discovery.companies, org).map(str::to_string));
         if let Some(existing_name) = name_collision {
             discovery.review.push(ReviewItem {
                 kind: "Conflicting organization name",
@@ -726,19 +744,20 @@ pub fn discover(
                 new_orgs.insert(login.clone(), company.id.clone());
                 discovery.companies.push(company);
             }
-            None => discovery.review.push(ReviewItem {
-                kind: "Unknown organization",
-                subject: code(&format!("@{login}")),
-                detail: format!(
-                    "{} in the profile of {}",
-                    if organization.is_some() {
-                        "no website on its GitHub profile"
-                    } else {
-                        "not a GitHub organization"
-                    },
-                    github_links(&users)
-                ),
-            }),
+            None => {
+                let reason = match organization {
+                    Some(org) if !org.website_url.trim().is_empty() => {
+                        format!("website not usable: {}", code(org.website_url.trim()))
+                    }
+                    Some(_) => "no website on its GitHub profile".to_string(),
+                    None => "not a GitHub organization".to_string(),
+                };
+                discovery.review.push(ReviewItem {
+                    kind: "Unknown organization",
+                    subject: code(&format!("@{login}")),
+                    detail: format!("{reason} in the profile of {}", github_links(&users)),
+                });
+            }
         }
     }
     discovery.companies.sort_by(|a, b| a.id.cmp(&b.id));
