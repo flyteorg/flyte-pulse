@@ -95,6 +95,10 @@ pub struct Contributor {
     pub is_bot: bool,
     pub profile_company: String,
     pub profile_observed_at: Option<Ts>,
+    /// Last profile refresh attempt that returned no matching account, used to
+    /// throttle retries without fabricating an observed profile state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_checked_at: Option<Ts>,
     /// HUMAN, BOT, AI, or UNKNOWN
     pub identity_kind: String,
     pub identity_kind_source: String,

@@ -142,7 +142,9 @@ function companyFilters(data) {
           JSON.stringify([repo.id, repo.target_branch]),
           repo.name,
         ]),
-        selected: JSON.stringify([filters.repository, filters.target_branch]),
+        selected: filters.repository
+          ? JSON.stringify([filters.repository, filters.target_branch || ""])
+          : "",
       }),
     ],
     '<p class="page-copy">Filters apply to activity. Profile matches include current and former affiliations across all periods.</p>',

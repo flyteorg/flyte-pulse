@@ -26,7 +26,7 @@ impl View<'_> {
                 totals.entry(row.key).or_default().add(row.kind, row.value);
             }
         }
-        let bounds = data.date_bounds(0..data.snapshot.metrics.len() as u32);
+        let bounds = data.date_bounds(0..data.snapshot.metrics.len() as u32, 0);
         let mut authored: HashMap<u32, usize> = HashMap::new();
         let mut committed: HashMap<u32, usize> = HashMap::new();
         for commit in &data.snapshot.commits {
@@ -123,16 +123,17 @@ impl View<'_> {
             global_rows.push(row);
         }
         let selected_ok = |repo: u32| selected.is_none_or(|s| s == repo);
-        let start = match days {
-            Some(days) => today - (days - 1),
-            None => global_rows
+        let range_start = days.map(|d| today - (d - 1));
+        let chart_start = range_start.unwrap_or_else(|| {
+            global_rows
                 .iter()
                 .chain(branch_rows.iter())
                 .filter(|row| selected_ok(row.repo))
                 .map(|row| row.date)
                 .min()
-                .unwrap_or(today),
-        };
+                .unwrap_or(today)
+                .min(today)
+        });
 
         let mut totals = Totals::default();
         let mut by_date: HashMap<i32, Totals> = HashMap::new();
@@ -140,7 +141,7 @@ impl View<'_> {
         // Languages of the repositories this person committed to, weighted by their commits.
         let mut commits_by_repo: HashMap<u32, i64> = HashMap::new();
         for row in &global_rows {
-            if !selected_ok(row.repo) || row.date < start || row.date > today {
+            if !selected_ok(row.repo) || !in_range(Some(row.date), range_start, Some(today)) {
                 continue;
             }
             if !multi_branch(row.repo) {
@@ -153,7 +154,7 @@ impl View<'_> {
             }
         }
         for row in &branch_rows {
-            if !selected_ok(row.repo) || row.date < start || row.date > today {
+            if !selected_ok(row.repo) || !in_range(Some(row.date), range_start, Some(today)) {
                 continue;
             }
             repository_metrics.entry((row.repo, row.branch)).or_default().add(row.kind, row.value);
@@ -166,24 +167,37 @@ impl View<'_> {
         options.sort_by_cached_key(|r| fold(&data.repo(*r).full_name()));
         let mut repository_activity = Vec::new();
         for &repo in &options {
+            if !selected_ok(repo) {
+                continue;
+            }
             for branch in data.repo(repo).branch_views() {
                 let branch_index = branch.map_or(0, |b| data.branch_filter(&b.name));
                 let values = repository_metrics.get(&(repo, branch_index)).copied().unwrap_or_default();
+                let commits = values.get(MetricKind::Commits);
+                let opened = values.get(MetricKind::PullRequestsCreated);
+                let merged = values.get(MetricKind::PullRequestsMerged);
+                let reviews = values.get(MetricKind::Reviews);
+                if commits == 0 && opened == 0 && merged == 0 && reviews == 0 {
+                    continue;
+                }
                 repository_activity.push(json!({
                     "id": data.repo_path(repo),
                     "target_branch": branch.map_or("", |b| b.name.as_str()),
                     "name": data.repository_label(repo, branch.map(|b| (b.name.as_str(), b.label.as_str()))),
-                    "commits": values.get(MetricKind::Commits),
-                    "pull_requests_opened": values.get(MetricKind::PullRequestsCreated),
-                    "pull_requests_merged": values.get(MetricKind::PullRequestsMerged),
-                    "reviews": values.get(MetricKind::Reviews),
+                    "commits": commits,
+                    "pull_requests_opened": opened,
+                    "pull_requests_merged": merged,
+                    "reviews": reviews,
                 }));
             }
         }
         sort_by_score(&mut repository_activity, |v| {
-            v["commits"].as_i64().unwrap_or(0) + v["pull_requests_opened"].as_i64().unwrap_or(0)
+            v["commits"].as_i64().unwrap_or(0)
+                + v["pull_requests_opened"].as_i64().unwrap_or(0)
+                + v["pull_requests_merged"].as_i64().unwrap_or(0)
+                + v["reviews"].as_i64().unwrap_or(0)
         });
-        let daily: Vec<Value> = (start..=today)
+        let daily: Vec<Value> = (chart_start..=today)
             .map(|day| {
                 let values = by_date.get(&day).copied().unwrap_or_default();
                 json!({
@@ -195,14 +209,14 @@ impl View<'_> {
             })
             .collect();
 
-        let range = |day: Option<i32>| in_range(day, Some(start), Some(today));
+        let range = |day: Option<i32>| in_range(day, range_start, Some(today));
         let mut pull_requests = Vec::new();
         let mut commits = Vec::new();
         let mut authored = 0;
         let mut committed = 0;
         let mut ai_usage = json!({"summary": {}, "top_models": []});
         let mut ai_provider_lines = json!([]);
-        if include_history {
+        if include_history && !data.is_bot(key) {
             pull_requests = data
                 .prs_newest_first
                 .iter()
@@ -243,8 +257,8 @@ impl View<'_> {
                     row
                 })
                 .collect();
-            ai_usage = self.contributor_ai_usage(key, start, selected);
-            ai_provider_lines = self.contributor_ai_provider_lines(key, start, selected);
+            ai_usage = self.contributor_ai_usage(key, range_start, selected);
+            ai_provider_lines = self.contributor_ai_provider_lines(key, range_start, selected);
         }
 
         let companies: HashMap<&str, &crate::snapshot::Company> =
@@ -287,7 +301,7 @@ impl View<'_> {
     }
 
     /// Explicit AI identities and attribution in one contributor's commits and PRs.
-    fn contributor_ai_usage(&self, key: u32, start: i32, selected: Option<u32>) -> Value {
+    fn contributor_ai_usage(&self, key: u32, start: Option<i32>, selected: Option<u32>) -> Value {
         let data = self.data;
         let today = self.today;
         let selected_ok = |repo: u32| selected.is_none_or(|s| s == repo);
@@ -301,7 +315,7 @@ impl View<'_> {
             }
             let model = &data.snapshot.ai_identities[identity as usize];
             let activity = models.entry(model.key.clone());
-            activity.describe(model);
+            activity.describe(model, true);
             if let Some(commit) = commit {
                 activity.commits.insert(commit);
                 activity.categories[role.index()].insert(commit);
@@ -317,7 +331,7 @@ impl View<'_> {
         for (index, commit) in data.snapshot.commits.iter().enumerate() {
             if !selected_ok(commit.repo)
                 || (commit.author != key && commit.committer != key)
-                || !in_range(day_of(commit.committed_at), Some(start), Some(today))
+                || !in_range(day_of(commit.committed_at), start, Some(today))
             {
                 continue;
             }
@@ -329,7 +343,7 @@ impl View<'_> {
         let author_is_ai = data.is_ai(key);
         for (index, pr) in data.snapshot.pull_requests.iter().enumerate() {
             let index = index as u32;
-            if !selected_ok(pr.repo) || pr.author != key || !in_range(day_of(pr.created_at), Some(start), Some(today)) {
+            if !selected_ok(pr.repo) || pr.author != key || !in_range(day_of(pr.created_at), start, Some(today)) {
                 continue;
             }
             for &commit in &data.commits_by_pr[index as usize] {
@@ -365,11 +379,10 @@ impl View<'_> {
             .collect();
         top_models.sort_by_cached_key(|v| {
             let commits = v["commits"].as_i64().unwrap_or(0);
-            std::cmp::Reverse((
-                commits + v["pull_requests"].as_i64().unwrap_or(0),
-                commits,
+            (
+                std::cmp::Reverse((commits + v["pull_requests"].as_i64().unwrap_or(0), commits)),
                 fold(v["name"].as_str().unwrap_or_default()),
-            ))
+            )
         });
         json!({
             "summary": {
@@ -384,7 +397,7 @@ impl View<'_> {
     }
 
     /// Merged PR additions counted once per AI provider for one contributor.
-    fn contributor_ai_provider_lines(&self, key: u32, start: i32, selected: Option<u32>) -> Value {
+    fn contributor_ai_provider_lines(&self, key: u32, start: Option<i32>, selected: Option<u32>) -> Value {
         let data = self.data;
         let provider = |identity: u32| data.snapshot.ai_identities[identity as usize].provider.as_str();
         let mut additions: HashMap<String, i64> = HashMap::new();
@@ -392,7 +405,7 @@ impl View<'_> {
         for (index, pr) in data.snapshot.pull_requests.iter().enumerate() {
             if selected.is_some_and(|s| s != pr.repo)
                 || pr.merged_at.is_none()
-                || !in_range(day_of(pr.merged_at), Some(start), Some(self.today))
+                || !in_range(day_of(pr.merged_at), start, Some(self.today))
             {
                 continue;
             }
@@ -413,7 +426,8 @@ impl View<'_> {
                 for trailer in &ai.trailers {
                     if trailer.ai_identity != NONE {
                         providers.insert(provider(trailer.ai_identity));
-                    } else if trailer.co_authored && trailer.resolved == key {
+                    }
+                    if trailer.co_authored && trailer.resolved == key {
                         participates = true;
                     }
                 }

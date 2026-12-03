@@ -41,13 +41,13 @@ pub(crate) struct DateBounds {
 }
 
 impl Dataset {
-    /// First and last activity from repository-wide rows only, so tracked branches
-    /// do not double count; shared line credit includes co-authors.
-    pub(crate) fn date_bounds(&self, rows: impl Iterator<Item = u32>) -> DateBounds {
+    /// First and last activity for `branch` (`0` is repository-wide, so tracked
+    /// branches do not double count); shared line credit includes co-authors.
+    pub(crate) fn date_bounds(&self, rows: impl Iterator<Item = u32>, branch: u32) -> DateBounds {
         let mut bounds = DateBounds::default();
         for index in rows {
             let row = &self.snapshot.metrics[index as usize];
-            if row.branch != 0 || !ACTIVITY_METRICS.contains(&row.kind) || row.value <= 0 || row.key == NONE {
+            if row.branch != branch || !ACTIVITY_METRICS.contains(&row.kind) || row.value <= 0 || row.key == NONE {
                 continue;
             }
             let first = bounds.first.entry(row.key).or_insert(row.date);
@@ -170,9 +170,9 @@ fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
 
-/// Descending by score, then descending by case-folded name; ties keep their order.
+/// Descending by score, then ascending by case-folded name; ties keep their order.
 pub(crate) fn sort_by_score(rows: &mut [Value], score: impl Fn(&Value) -> i64) {
-    rows.sort_by_cached_key(|row| Reverse((score(row), fold(&text(row, "name")))));
+    rows.sort_by_cached_key(|row| (Reverse(score(row)), fold(&text(row, "name"))));
 }
 
 impl View<'_> {
@@ -210,12 +210,11 @@ impl View<'_> {
             }),
         };
         let first_date = metric_dates.map_or(today, |d| d.0);
-        let last_date = metric_dates.map_or(today, |d| d.1);
         let start = match days {
             Some(days) => today - (days - 1),
-            None => first_date,
+            None => first_date.min(today),
         };
-        let end = today.max(last_date);
+        let end = today;
 
         let scoped: Vec<u32> = match (scope, repo_filter) {
             (_, Some(None)) => Vec::new(),
@@ -247,14 +246,15 @@ impl View<'_> {
             if target.is_some() && row.branch == 0 {
                 continue;
             }
-            totals.add(row.kind, row.value);
             // Reviewing is credited separately; it does not make anyone an active contributor.
             if row.kind == MetricKind::Reviews {
                 if data.is_human(row.key) {
+                    totals.add(row.kind, row.value);
                     *reviewer_totals.entry(row.key) += row.value;
                 }
                 continue;
             }
+            totals.add(row.kind, row.value);
             daily.entry(row.date).or_default().add(row.kind, row.value);
             // AI attribution keys (`ai-model:`, `ai-provider:`) carry shared diff metrics
             // for the AI views; they are not contributors.
@@ -300,7 +300,7 @@ impl View<'_> {
         let human_top: Vec<(u32, Value)> = top.iter().filter(|(key, _)| data.is_human(*key)).cloned().collect();
         let active_human = contributor_totals.entries.iter().filter(|(key, _)| data.is_human(*key)).count();
 
-        let bounds = data.date_bounds(scoped.iter().copied());
+        let bounds = data.date_bounds(scoped.iter().copied(), target.unwrap_or(0));
         let selected_first: HashMap<u32, i32> = match repo_filter {
             Some(Some(repo)) => {
                 bounds.first_by_repo.iter().filter_map(|(key, dates)| dates.get(&repo).map(|d| (*key, *d))).collect()
@@ -391,6 +391,7 @@ impl View<'_> {
             "metrics_version": meta.version,
             "raw_version": meta.raw_version,
             "serving_version": meta.version,
+            "filters": {"days": days_value(days), "repository": data.repository_filter_value(repository)},
             "repositories": data.repository_options(),
             "summary": {
                 "pull_requests_opened": totals.get(MetricKind::PullRequestsCreated),
@@ -434,7 +435,10 @@ impl View<'_> {
                     .pull_requests
                     .iter()
                     .filter(|pr| {
-                        pr.repo == index as u32 && pr.state == "open" && branch_index.is_none_or(|b| pr.branch == b)
+                        pr.repo == index as u32
+                            && pr.state == "open"
+                            && !data.is_bot(pr.author)
+                            && branch_index.is_none_or(|b| pr.branch == b)
                     })
                     .fold((0, 0), |(open, stale), pr| (open + 1, stale + i64::from(Dataset::is_stale(pr, self.today))));
                 output.push(json!({
@@ -466,25 +470,35 @@ impl View<'_> {
         let activity = self.dashboard(scope, days, Some(id), target_branch);
         let start = days.map(|d| self.today - (d - 1));
         let pr_at = |i: u32| &data.snapshot.pull_requests[i as usize];
-        let in_scope = |i: u32| pr_at(i).repo == repo_index && branch_index.is_none_or(|b| pr_at(i).branch == b);
-        // The 50 newest pull requests opened or merged in the range, and every open one, so
-        // stale pull requests are listed whatever the range; most recently active first.
-        let mut shown: Vec<u32> = data
+        let in_scope = |i: u32| {
+            let pr = pr_at(i);
+            pr.repo == repo_index && !data.is_bot(pr.author) && branch_index.is_none_or(|b| pr.branch == b)
+        };
+        // The 50 most recently active closed/merged pull requests opened or merged in the
+        // range, plus every open one so stale pull requests are listed whatever the range.
+        let mut closed_or_merged: Vec<u32> = data
             .prs_newest_first
             .iter()
             .copied()
             .filter(|&i| {
+                let pr = pr_at(i);
                 in_scope(i)
-                    && (in_range(day_of(pr_at(i).created_at), start, Some(self.today))
-                        || in_range(day_of(pr_at(i).merged_at), start, Some(self.today)))
+                    && pr.state != "open"
+                    && (in_range(day_of(pr.created_at), start, Some(self.today))
+                        || in_range(day_of(pr.merged_at), start, Some(self.today)))
             })
-            .take(50)
             .collect();
+        closed_or_merged.sort_by_key(|&i| {
+            let pr = pr_at(i);
+            Reverse((pr.updated_at.or(pr.merged_at).or(pr.created_at), pr.number))
+        });
+        let mut shown: Vec<u32> = closed_or_merged.into_iter().take(50).collect();
         shown
             .extend((0..data.snapshot.pull_requests.len() as u32).filter(|&i| in_scope(i) && pr_at(i).state == "open"));
-        shown.sort_unstable();
-        shown.dedup();
-        shown.sort_by_key(|&i| std::cmp::Reverse((pr_at(i).updated_at.or(pr_at(i).created_at), pr_at(i).number)));
+        shown.sort_by_key(|&i| {
+            let pr = pr_at(i);
+            Reverse((pr.updated_at.or(pr.merged_at).or(pr.created_at), pr.number))
+        });
         let pull_requests: Vec<Value> = shown.into_iter().map(|i| data.pull_request_view(i, self.today)).collect();
         let selected_label = repo
             .target_branches

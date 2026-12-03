@@ -31,19 +31,25 @@ pub fn plan_links(
     parents: impl Fn(&str) -> Option<Vec<String>>,
     first_parent_merges: &HashMap<String, (String, String)>,
 ) -> Option<LinkPlan> {
-    let head = if !inputs.head_sha.is_empty() { Some(inputs.head_sha) } else { inputs.pull_head };
-    if !inputs.merge_commit_sha.is_empty()
+    let safe_ref = |s: &str| !s.is_empty() && !s.starts_with('-');
+    let head = if safe_ref(inputs.head_sha) { Some(inputs.head_sha) } else { inputs.pull_head.filter(|s| safe_ref(s)) };
+    if safe_ref(inputs.merge_commit_sha)
         && let Some(merge_parents) = parents(inputs.merge_commit_sha)
         && merge_parents.len() >= 2
+        && safe_ref(&merge_parents[0])
     {
-        let head = head.unwrap_or(&merge_parents[1]).to_string();
-        return Some(LinkPlan::MergeRange { head, base: merge_parents[0].clone() });
+        let head = head.or_else(|| safe_ref(&merge_parents[1]).then_some(merge_parents[1].as_str()));
+        if let Some(head) = head {
+            return Some(LinkPlan::MergeRange { head: head.to_string(), base: merge_parents[0].clone() });
+        }
     }
     for candidate in [inputs.head_sha, inputs.pull_head.unwrap_or("")] {
-        if candidate.is_empty() {
+        if !safe_ref(candidate) {
             continue;
         }
-        if let Some((_, first_parent)) = first_parent_merges.get(candidate) {
+        if let Some((_, first_parent)) = first_parent_merges.get(candidate)
+            && safe_ref(first_parent)
+        {
             return Some(LinkPlan::MergeRange { head: candidate.to_string(), base: first_parent.clone() });
         }
     }

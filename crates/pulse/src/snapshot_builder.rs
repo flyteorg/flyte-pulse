@@ -16,7 +16,9 @@ use pulse_core::time::{format_date, format_timestamp};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::attribution::{TrailerRole, ai_model_identity, commit_subject, is_ai_name, normalized_ai_name};
+use crate::attribution::{
+    TrailerRole, ai_model_identity, commit_subject, is_ai_name, normalized_ai_name, redact_emails,
+};
 use crate::companies::CompanyCatalog;
 use crate::config::hex;
 use crate::metrics::{Facts, build_company_metrics, build_daily_metrics};
@@ -118,11 +120,16 @@ impl<'a> Interner<'a> {
     /// The AI identity of a contributor or name that is AI by identity kind or by name.
     fn provider_identity(&mut self, value: &str, contributor_id: &str) -> u32 {
         let facts = self.facts;
-        let is_ai = facts.kind(contributor_id) == "AI" || is_ai_name(value, &facts.known_ai_names);
-        if !is_ai {
+        let by_name = is_ai_name(value, &facts.known_ai_names);
+        let by_kind = facts.kind(contributor_id) == "AI";
+        if !by_kind && !by_name {
             return NONE;
         }
-        let name = facts.label(contributor_id).unwrap_or(value).to_string();
+        let name = if by_name && !value.trim().is_empty() {
+            value.to_string()
+        } else {
+            facts.label(contributor_id).unwrap_or(value).to_string()
+        };
         self.identity(&name)
     }
 
@@ -235,7 +242,13 @@ pub fn build_snapshot(state: &State, companies: &CompanyCatalog, generated_at: i
             login: c.login.clone(),
             display_name: c.display_name.clone(),
             profile_url: c.profile_url.clone(),
-            kind: if c.identity_kind.is_empty() { "UNKNOWN".into() } else { c.identity_kind.clone() },
+            kind: if !c.identity_kind.is_empty() {
+                c.identity_kind.clone()
+            } else if c.is_bot {
+                "BOT".into()
+            } else {
+                "UNKNOWN".into()
+            },
             kind_source: if c.identity_kind_source.is_empty() {
                 "UNKNOWN".into()
             } else {
@@ -244,7 +257,7 @@ pub fn build_snapshot(state: &State, companies: &CompanyCatalog, generated_at: i
             profile_company: c.profile_company.clone(),
             is_bot: c.is_bot,
             affiliation: companies.current_affiliation(c, &today),
-            affiliations: companies.periods.get(&c.id).cloned().unwrap_or_default(),
+            affiliations: companies.curated_affiliations(&c.id),
             maintainer_days: companies.maintainer_days(&c.id),
         })
         .collect();
@@ -322,12 +335,12 @@ pub fn build_snapshot(state: &State, companies: &CompanyCatalog, generated_at: i
             author_name: if has_label(&commit.author_contributor_id) {
                 String::new()
             } else {
-                commit.author_name.clone()
+                redact_emails(&commit.author_name)
             },
             committer_name: if has_label(&commit.committer_contributor_id) {
                 String::new()
             } else {
-                commit.committer_name.clone()
+                redact_emails(&commit.committer_name)
             },
             committed_at: commit.committed_at.map(|t| t.0),
             subject: commit_subject(&commit.message),

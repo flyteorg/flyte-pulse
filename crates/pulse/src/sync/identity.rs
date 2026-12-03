@@ -77,7 +77,18 @@ pub fn corporate_domain(email: &str) -> String {
     let placeholder = ["example.com", "example.org", "example.net"].contains(&domain.as_str())
         || [".test", ".invalid", ".example"].iter().any(|suffix| domain.ends_with(suffix))
         || domain.split('.').any(|label| label == "alumni" || label == "alum");
-    if local.is_empty() || free || noreply || placeholder || !domain.contains('.') {
+    let valid_domain = domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        && domain.rsplit('.').next().is_some_and(|tld| {
+            (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (tld.len() > 4 && tld.starts_with("xn--"))
+        });
+    if local.is_empty() || free || noreply || placeholder || !valid_domain {
         return String::new();
     }
     domain
@@ -149,6 +160,7 @@ impl Account {
             is_bot,
             profile_company: self.company.as_deref().unwrap_or("").trim().to_string(),
             profile_observed_at: Some(observed_at),
+            profile_checked_at: None,
             identity_kind,
             identity_kind_source,
             profile_name_checked: !name.is_empty(),
@@ -181,14 +193,22 @@ pub fn merge_contributor(old: Option<&Contributor>, update: Contributor) -> Cont
     } else {
         display_name.to_string()
     };
+    if !row.login.eq_ignore_ascii_case(&login) {
+        row.profile_checked_at = None;
+    }
     row.login = login;
     if !update.profile_url.is_empty() {
         row.profile_url = update.profile_url;
     }
     if !update.identity_kind.is_empty() && update.identity_kind != "UNKNOWN" {
-        row.identity_kind = update.identity_kind;
-        row.identity_kind_source = update.identity_kind_source;
-        row.is_bot = update.is_bot || row.identity_kind == "BOT";
+        let protected = matches!(row.identity_kind_source.as_str(), "BOT_NAME_HEURISTIC" | "BOT_EMAIL_HEURISTIC");
+        let allow_override =
+            !protected || update.identity_kind_source == "CATALOG_RULE" || update.identity_kind == "BOT";
+        if allow_override {
+            row.identity_kind = update.identity_kind;
+            row.identity_kind_source = update.identity_kind_source;
+            row.is_bot = update.is_bot || row.identity_kind == "BOT";
+        }
     }
     if row.provider.is_empty() {
         row.provider = update.provider;
@@ -264,6 +284,7 @@ pub fn apply_profile(row: &mut Contributor, profile: &Account, observed_at: Ts) 
         row.organizations = organizations;
     }
     row.profile_observed_at = Some(observed_at);
+    row.profile_checked_at = None;
     row.profile_name_checked = true;
 }
 
@@ -318,6 +339,54 @@ mod tests {
         assert_eq!(renamed.login, "ada2");
         assert_eq!(renamed.display_name, "Ada L.");
         assert_eq!(renamed.profile_company, "Analytical Engines");
+
+        // Heuristic bot classification is not reverted by a later GitHub User payload.
+        let mut bot = row("helper-bot", "helper-bot", "");
+        bot.identity_kind = "BOT".into();
+        bot.identity_kind_source = "BOT_NAME_HEURISTIC".into();
+        bot.is_bot = true;
+        let synced = merge_contributor(Some(&bot), row("helper-bot", "Helper Bot", ""));
+        assert_eq!(synced.identity_kind, "BOT");
+        assert_eq!(synced.identity_kind_source, "BOT_NAME_HEURISTIC");
+        assert!(synced.is_bot);
+
+        // Removing a catalog rule allows a subsequent GitHub User payload to restore HUMAN.
+        let mut former_rule_bot = row("former-bot", "Former Bot", "");
+        former_rule_bot.identity_kind = "BOT".into();
+        former_rule_bot.identity_kind_source = "CATALOG_RULE".into();
+        former_rule_bot.is_bot = true;
+        let restored = merge_contributor(Some(&former_rule_bot), row("former-bot", "Former Bot", ""));
+        assert_eq!(restored.identity_kind, "HUMAN");
+        assert_eq!(restored.identity_kind_source, "GITHUB_ACCOUNT_TYPE");
+        assert!(!restored.is_bot);
+
+        // A failed lookup recorded in profile_checked_at does not fabricate an empty
+        // company observation when the profile is later fetched successfully.
+        let mut unchecked = row("old-login", "Old", "");
+        unchecked.profile_observed_at = None;
+        unchecked.profile_name_checked = false;
+        unchecked.profile_checked_at = Some(Ts(1_700_000_000));
+        let mut renamed_back = merge_contributor(Some(&unchecked), row("new-login", "New", ""));
+        assert_eq!(renamed_back.profile_checked_at, None);
+        apply_profile(
+            &mut renamed_back,
+            &Account {
+                database_id: 1,
+                login: "new-login".into(),
+                name: Some("New".into()),
+                company: Some("Acme".into()),
+                ..Account::default()
+            },
+            Ts(1_700_100_000),
+        );
+        assert_eq!(renamed_back.profile_company_history.len(), 1);
+        assert_eq!(renamed_back.profile_company_history[0].company, "Acme");
+
+        // Malformed email domains are rejected; IDN punycode TLDs are preserved.
+        assert_eq!(corporate_domain("a@1.2"), "");
+        assert_eq!(corporate_domain("a@foo: bar.com"), "");
+        assert_eq!(corporate_domain("a@-bad.com"), "");
+        assert_eq!(corporate_domain("a@corp.xn--p1ai"), "corp.xn--p1ai");
     }
 
     #[test]

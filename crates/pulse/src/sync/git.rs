@@ -144,8 +144,10 @@ impl GitRepo {
         // Write from another thread so a full stdout pipe cannot deadlock us.
         let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
         let output = child.wait_with_output()?;
-        writer.join().expect("stdin writer panicked")?;
-        finish(args, output)
+        let write_result = writer.join().expect("stdin writer panicked");
+        let stdout = finish(args, output)?;
+        write_result?;
+        Ok(stdout)
     }
 
     /// Fetch refspecs in batches; `options` (for example `--shallow-since=...`)
@@ -196,6 +198,7 @@ impl GitRepo {
     pub fn rev_list(&self, args: &[String]) -> Result<Vec<String>> {
         let mut command: Vec<&str> = vec!["rev-list"];
         command.extend(args.iter().map(String::as_str));
+        command.push("--");
         Ok(self.run(&command)?.lines().map(str::to_string).filter(|l| !l.is_empty()).collect())
     }
 
@@ -228,6 +231,7 @@ impl GitRepo {
         }
         let mut args: Vec<&str> = vec!["log", "--numstat", LOG_FORMAT];
         args.extend(refs.iter().map(String::as_str));
+        args.push("--");
         Ok(parse_log(&self.run(&args)?))
     }
 
@@ -243,7 +247,7 @@ impl GitRepo {
     /// `second parent -> (merge commit, first parent)` for merges on the first-parent
     /// history of `branch_ref`, used to find merge-commit pull requests.
     pub fn first_parent_merges(&self, branch_ref: &str) -> Result<HashMap<String, (String, String)>> {
-        let output = self.run(&["log", "--first-parent", "--merges", "--format=%H %P", branch_ref])?;
+        let output = self.run(&["log", "--first-parent", "--merges", "--format=%H %P", branch_ref, "--"])?;
         let mut merges = HashMap::new();
         for line in output.lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
@@ -259,7 +263,7 @@ fn finish(args: &[&str], output: std::process::Output) -> Result<String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
-        let detail = &detail[detail.len().saturating_sub(1500)..];
+        let detail = &detail[detail.ceil_char_boundary(detail.len().saturating_sub(1500))..];
         let shown: Vec<&str> = args.iter().take(4).copied().collect();
         bail!("git {} failed ({}): {detail}", shown.join(" "), output.status);
     }

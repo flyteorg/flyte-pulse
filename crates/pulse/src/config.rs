@@ -125,12 +125,33 @@ pub fn load_catalog(path: &Path) -> Result<Catalog> {
         if host != "github.com" {
             bail!("{context}: only github.com repositories are supported, got {host:?}");
         }
+        let valid_slug = |s: &str| {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && !s.starts_with('-')
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        if !valid_slug(owner) || !valid_slug(name) {
+            bail!("{context}: invalid GitHub repository {owner}/{name}");
+        }
         let mut branch_names = HashSet::new();
         let mut target_branches = Vec::new();
         for branch in &repository.target_branches {
             let branch_name = branch.name.trim();
-            if branch_name.is_empty() {
-                bail!("repository {owner}/{name} has an empty target branch name");
+            let invalid_branch = branch_name.is_empty()
+                || branch_name == "@"
+                || branch_name.starts_with(['-', '/'])
+                || branch_name.ends_with(['/', '.'])
+                || branch_name.contains("..")
+                || branch_name.contains("//")
+                || branch_name.contains("@{")
+                || branch_name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock"))
+                || branch_name.chars().any(|c| {
+                    c.is_whitespace() || c.is_control() || matches!(c, ':' | '?' | '*' | '[' | '\\' | '^' | '~')
+                });
+            if invalid_branch {
+                bail!("repository {owner}/{name} has an invalid target branch name {branch_name:?}");
             }
             if !branch_names.insert(branch_name.to_string()) {
                 bail!("duplicate target branch {branch_name:?} in repository {owner}/{name}");
@@ -228,9 +249,7 @@ pub fn apply_identity_rules(contributors: &mut [Contributor], identity_rules: &H
         if let Some(kind) = identity_rules.get(&contributor.login.trim().to_lowercase()) {
             contributor.identity_kind = kind.clone();
             contributor.identity_kind_source = "CATALOG_RULE".into();
-            if kind == "BOT" {
-                contributor.is_bot = true;
-            }
+            contributor.is_bot = kind == "BOT";
         }
     }
 }
@@ -286,6 +305,17 @@ mod tests {
         assert_eq!(contributors[0].identity_kind, "AI");
         assert_eq!(contributors[0].identity_kind_source, "CATALOG_RULE");
         assert!(!contributors[0].is_bot);
+
+        // Overriding a bot back to HUMAN clears is_bot.
+        let mut human_bot = vec![Contributor {
+            login: "dyu-bot".into(),
+            identity_kind: "BOT".into(),
+            is_bot: true,
+            ..Contributor::default()
+        }];
+        apply_identity_rules(&mut human_bot, &HashMap::from([("dyu-bot".into(), "HUMAN".into())]));
+        assert_eq!(human_bot[0].identity_kind, "HUMAN");
+        assert!(!human_bot[0].is_bot);
     }
 
     #[test]
@@ -295,5 +325,21 @@ mod tests {
         assert_eq!(classify_github_account("dependabot[bot]", "Bot", &rules).0, "BOT");
         assert_eq!(classify_github_account("renovate[bot]", "", &rules).1, "BOT_LOGIN_HEURISTIC");
         assert_eq!(classify_github_account("octocat", "User", &rules).0, "HUMAN");
+    }
+
+    #[test]
+    fn rejects_invalid_target_branch_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repositories.yaml");
+        for bad in ["*", "main:other", "release.lock", "a//b", "v1@{0}", ".hidden", "release/.hidden", "@", "trail/"] {
+            std::fs::write(
+                &path,
+                format!(
+                    "repositories:\n  - provider: GITHUB\n    host: github.com\n    owner: flyteorg\n    name: flyte\n    status: ACTIVE\n    target_branches:\n      - name: {bad:?}\n"
+                ),
+            )
+            .unwrap();
+            assert!(load_catalog(&path).is_err(), "expected {bad:?} to be rejected");
+        }
     }
 }

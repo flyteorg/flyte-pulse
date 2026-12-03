@@ -75,7 +75,7 @@ pub fn run(args: DiscoverArgs) -> Result<()> {
             Err(error) => {
                 // Report instead of failing: discovery must never block the sync and deploy.
                 println!("::warning::Company discovery edits were not applied: {error:#}");
-                format!("> [!WARNING]\n> The candidates below were not applied: {error:#}")
+                format!("> [!WARNING]\n> The candidates below were not applied: {}", code(&format!("{error:#}")))
             }
         });
     }
@@ -222,6 +222,7 @@ pub struct Change {
 #[derive(Clone, Debug)]
 pub struct Period {
     pub login: String,
+    pub contributor_id: String,
     pub company_id: String,
     pub valid_from: String,
     pub valid_until: String,
@@ -358,12 +359,19 @@ fn company_id(login: &str, taken: &HashSet<String>) -> String {
 /// An HTTPS website URL from a GitHub organization profile, if usable.
 fn https_website(url: &str) -> Option<String> {
     let url = url.trim();
-    if url.is_empty() {
+    if url.is_empty() || url.contains('@') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    (host.contains('.') && !host.contains('@')).then(|| format!("https://{rest}"))
+    let valid_host = host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    valid_host.then(|| format!("https://{rest}"))
 }
 
 fn is_human(contributor: &Contributor) -> bool {
@@ -388,7 +396,22 @@ fn github_links(logins: &[String]) -> String {
 
 /// Free-form text, such as a profile company, as a code span inside a table cell.
 fn code(value: &str) -> String {
-    format!("`{}`", value.replace('`', "'").replace('|', "\\|"))
+    let clean: String = value
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .collect();
+    format!("`{}`", clean.replace('`', "'").replace('|', "\\|"))
+}
+
+/// Text placed in a Markdown table cell without breaking the row, rendering active
+/// Markdown/HTML/issue links, or creating `@`-mentions.
+fn cell(value: &str) -> String {
+    let clean: String = value
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .collect();
+    let clean = clean.trim();
+    if clean.contains(['@', '#', '[', ']', '<', '>', '`']) { code(clean) } else { clean.replace('|', "\\|") }
 }
 
 /// Unknown accounts named like bots are reported, never reclassified or affiliated.
@@ -470,16 +493,23 @@ fn new_company(
 ) -> NewCompany {
     let id = company_id(&org.login, taken);
     taken.insert(id.clone());
-    let name = org.name.trim();
+    let name: String = org.name.split_whitespace().collect::<Vec<_>>().join(" ");
     NewCompany {
         id,
-        canonical_name: if name.is_empty() { org.login.clone() } else { name.to_string() },
+        canonical_name: if name.is_empty() { org.login.clone() } else { name },
         website_url,
         alias: format!("@{}", org.login),
         domains,
         logins,
         evidence,
     }
+}
+
+/// Whether `org`'s display name collides with a company already proposed in this run.
+fn proposed_name_collision<'a>(companies: &'a [NewCompany], org: &Organization) -> Option<&'a str> {
+    let org_name = if org.name.trim().is_empty() { org.login.as_str() } else { org.name.trim() };
+    let normalized = normalize_company(org_name);
+    companies.iter().find(|c| normalize_company(&c.canonical_name) == normalized).map(|c| c.canonical_name.as_str())
 }
 
 /// The single organization handle in a profile company field, ignoring listed
@@ -617,6 +647,23 @@ pub fn discover(
                 if let Some(company) = known_company(catalog, &org) {
                     domain_proposals.insert(domain.to_string(), company.clone());
                     discovery.domains.push(DomainMapping { company_id: company, domain: domain.to_string(), evidence });
+                } else if let Some(company) =
+                    discovery.companies.iter_mut().find(|c| c.alias.eq_ignore_ascii_case(&format!("@{}", org.login)))
+                {
+                    if !company.domains.iter().any(|d| d == domain) {
+                        company.domains.push(domain.to_string());
+                    }
+                    domain_proposals.insert(domain.to_string(), company.id.clone());
+                } else if let Some(existing_name) = proposed_name_collision(&discovery.companies, &org) {
+                    discovery.review.push(ReviewItem {
+                        kind: "Conflicting organization name",
+                        subject: code(&format!("@{}", org.login)),
+                        detail: format!(
+                            "shares name {} with another proposed organization; domain {} ({summary})",
+                            cell(existing_name),
+                            code(domain)
+                        ),
+                    });
                 } else if let Some(website_url) = https_website(&org.website_url) {
                     let company =
                         new_company(&org, website_url, vec![domain.to_string()], Vec::new(), evidence, &mut taken);
@@ -675,6 +722,21 @@ pub fn discover(
             }
             continue;
         }
+        let name_collision = organization
+            .as_ref()
+            .and_then(|org| proposed_name_collision(&discovery.companies, org).map(str::to_string));
+        if let Some(existing_name) = name_collision {
+            discovery.review.push(ReviewItem {
+                kind: "Conflicting organization name",
+                subject: code(&format!("@{login}")),
+                detail: format!(
+                    "shares name {} with another proposed organization; named by {}",
+                    cell(&existing_name),
+                    github_links(&users)
+                ),
+            });
+            continue;
+        }
         match organization.as_ref().and_then(|o| https_website(&o.website_url).map(|url| (o, url))) {
             Some((org, website_url)) => {
                 let evidence = format!("GitHub organization {}", github_link(&org.login));
@@ -682,19 +744,20 @@ pub fn discover(
                 new_orgs.insert(login.clone(), company.id.clone());
                 discovery.companies.push(company);
             }
-            None => discovery.review.push(ReviewItem {
-                kind: "Unknown organization",
-                subject: code(&format!("@{login}")),
-                detail: format!(
-                    "{} in the profile of {}",
-                    if organization.is_some() {
-                        "no website on its GitHub profile"
-                    } else {
-                        "not a GitHub organization"
-                    },
-                    github_links(&users)
-                ),
-            }),
+            None => {
+                let reason = match organization {
+                    Some(org) if !org.website_url.trim().is_empty() => {
+                        format!("website not usable: {}", code(org.website_url.trim()))
+                    }
+                    Some(_) => "no website on its GitHub profile".to_string(),
+                    None => "not a GitHub organization".to_string(),
+                };
+                discovery.review.push(ReviewItem {
+                    kind: "Unknown organization",
+                    subject: code(&format!("@{login}")),
+                    detail: format!("{reason} in the profile of {}", github_links(&users)),
+                });
+            }
         }
     }
     discovery.companies.sort_by(|a, b| a.id.cmp(&b.id));
@@ -765,6 +828,7 @@ pub fn discover(
 
         let undated = catalog.current.get(id);
         let periods = catalog.periods.get(id).cloned().unwrap_or_default();
+        let mut change_date: Option<String> = None;
         if undated.is_none() && periods.is_empty() {
             // Without credited activity an affiliation would credit nothing.
             if let Some((company, evidence)) = &signal
@@ -781,9 +845,23 @@ pub fn discover(
             }
         } else {
             let effective = catalog.effective(id, &today_date).map(|a| a.company_id.clone()).unwrap_or_default();
-            let mut changed = false;
-            let map_profile =
-                |value: &str| -> String { catalog.aliases.get(&normalize_company(value)).cloned().unwrap_or_default() };
+            let map_profile = |value: &str| -> String {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return String::new();
+                }
+                if let Some(company) = catalog.aliases.get(&normalize_company(trimmed)) {
+                    return company.clone();
+                }
+                if let Some(handle) = single_handle(trimmed, ignore) {
+                    return catalog
+                        .organization_company(&handle)
+                        .map(str::to_string)
+                        .or_else(|| new_orgs.get(&handle.to_lowercase()).cloned())
+                        .unwrap_or_default();
+                }
+                String::new()
+            };
             // A profile change matters only when the person contributed on or after it;
             // otherwise the current affiliation already covers all their activity. The
             // observations stay, so the change is proposed if they contribute again.
@@ -792,7 +870,10 @@ pub fn discover(
             if let [.., previous, last] = contributor.profile_company_history.as_slice() {
                 let (before, after) = (map_profile(&previous.company), map_profile(&last.company));
                 let since = last.observed_at.map(|t| date(t.0)).unwrap_or_default();
-                if before != after && after != effective && active_since(&since) {
+                let unmapped_non_empty = after.is_empty()
+                    && !last.company.trim().is_empty()
+                    && !ignore.profile_companies.contains(&normalize_company(&last.company));
+                if before != after && after != effective && active_since(&since) && !unmapped_non_empty {
                     let until =
                         previous.last_observed_at.or(previous.observed_at).map(|t| date(t.0)).unwrap_or_default();
                     discovery.changes.push(Change {
@@ -810,10 +891,12 @@ pub fn discover(
                             code(&last.company)
                         ),
                     });
-                    changed = true;
+                    change_date = Some(since);
                 }
             }
-            if !changed && let [.., previous, last] = contributor.organization_history.as_slice() {
+            if change_date.is_none()
+                && let [.., previous, last] = contributor.organization_history.as_slice()
+            {
                 let companies = |orgs: &[String]| -> BTreeSet<String> {
                     orgs.iter()
                         .filter(|o| !ignore.organizations.contains(*o))
@@ -832,6 +915,13 @@ pub fn discover(
                 if let Some(to) = target
                     && active_since(&since)
                 {
+                    let format_orgs = |orgs: &[String]| -> String {
+                        if orgs.is_empty() {
+                            "none".to_string()
+                        } else {
+                            orgs.iter().map(|o| code(o)).collect::<Vec<_>>().join(", ")
+                        }
+                    };
                     discovery.changes.push(Change {
                         login: contributor.login.clone(),
                         contributor_id: id.to_string(),
@@ -841,39 +931,40 @@ pub fn discover(
                         first_activity: first_activity.clone(),
                         last_activity: last_activity.clone(),
                         evidence: format!(
-                            "{}: public organizations changed from {:?} to {:?} (first seen {since})",
+                            "{}: public organizations changed from {} to {} (first seen {since})",
                             profile_link(contributor),
-                            previous.organizations,
-                            last.organizations
+                            format_orgs(&previous.organizations),
+                            format_orgs(&last.organizations)
                         ),
                     });
-                    changed = true;
+                    change_date = Some(since);
                 }
             }
-            if !changed
+            if change_date.is_none()
                 && let Some((company, run)) = latest_domain
                 && *company != effective
             {
                 let previous_last = mapped_runs.iter().filter(|(c, _)| *c == effective).map(|(_, r)| r.last).max();
                 if previous_last.is_some_and(|last| last <= run.first + DOMAIN_OVERLAP_DAYS * SECONDS_PER_DAY) {
+                    let since = date(run.first);
                     discovery.changes.push(Change {
                         login: contributor.login.clone(),
                         contributor_id: id.to_string(),
                         from: effective.clone(),
                         to: company.clone(),
-                        date: date(run.first),
+                        date: since.clone(),
                         first_activity: first_activity.clone(),
                         last_activity: last_activity.clone(),
                         evidence: format!("{}: {}", profile_link(contributor), domain_evidence(run)),
                     });
-                    changed = true;
+                    change_date = Some(since);
                 }
             }
             // A conflict matters only while the current affiliation covers activity: when
             // the latest activity falls under another period, nothing is credited by it.
             let current_has_activity = !last_activity.is_empty()
                 && catalog.effective(id, &last_activity).map_or("", |a| a.company_id.as_str()) == effective;
-            if !changed
+            if change_date.is_none()
                 && current_has_activity
                 && let Some((company, evidence)) = &signal
                 && *company != effective
@@ -881,7 +972,11 @@ pub fn discover(
                 discovery.review.push(ReviewItem {
                     kind: "Conflicting signal",
                     subject: profile_link(contributor),
-                    detail: format!("curated as {}, but {evidence} ({})", name(&effective), new_company_name(company)),
+                    detail: format!(
+                        "curated as {}, but {evidence} ({})",
+                        cell(&name(&effective)),
+                        cell(&new_company_name(company))
+                    ),
                 });
             }
         }
@@ -917,7 +1012,9 @@ pub fn discover(
                     let overlaps = periods.iter().any(|p| {
                         p.valid_from < valid_until && (p.valid_until.is_empty() || valid_from < p.valid_until)
                     });
-                    if covered || overlaps {
+                    let overlaps_change =
+                        change_date.as_deref().is_some_and(|d| !d.is_empty() && valid_until.as_str() > d);
+                    if covered || overlaps || overlaps_change {
                         continue;
                     }
                     if index == merged.len() - 2 {
@@ -925,6 +1022,7 @@ pub fn discover(
                     }
                     discovery.periods.push(Period {
                         login: contributor.login.clone(),
+                        contributor_id: id.to_string(),
                         company_id: company.clone(),
                         valid_from,
                         valid_until,
@@ -947,7 +1045,10 @@ pub fn discover(
                     discovery.affiliations.iter_mut().find(|a| a.login == contributor.login && a.company_id == *latest);
                 if let Some(affiliation) = proposed {
                     affiliation.valid_from = Some(valid_from);
-                } else if undated.is_some_and(|a| a.company_id == *latest) {
+                } else if change_date.is_none()
+                    && undated.is_some_and(|a| a.company_id == *latest)
+                    && periods.iter().all(|p| !p.valid_until.is_empty() && p.valid_until <= valid_from)
+                {
                     discovery.current_starts.push(CurrentStart {
                         login: contributor.login.clone(),
                         contributor_id: id.to_string(),
@@ -1014,12 +1115,12 @@ pub fn markdown(discovery: &Discovery, catalog: &CompanyCatalog, applied: Option
                 if c.logins.is_empty() { String::new() } else { format!("; named by {}", github_links(&c.logins)) };
             let _ = writeln!(
                 out,
-                "| {} (`{}`) | {} | `{}` | {} | {}{named} |",
-                c.canonical_name,
-                c.id,
-                c.website_url,
-                c.alias,
-                c.domains.join(", "),
+                "| {} ({}) | {} | {} | {} | {}{named} |",
+                cell(&c.canonical_name),
+                code(&c.id),
+                cell(&c.website_url),
+                code(&c.alias),
+                cell(&c.domains.join(", ")),
                 c.evidence
             );
         }
@@ -1028,14 +1129,15 @@ pub fn markdown(discovery: &Discovery, catalog: &CompanyCatalog, applied: Option
     if !discovery.aliases.is_empty() {
         let _ = writeln!(out, "### Company aliases\n\n| Alias | Company | Named by |\n|---|---|---|");
         for a in &discovery.aliases {
-            let _ = writeln!(out, "| `{}` | {} | {} |", a.alias, name(&a.company_id), github_links(&a.logins));
+            let _ =
+                writeln!(out, "| {} | {} | {} |", code(&a.alias), cell(&name(&a.company_id)), github_links(&a.logins));
         }
         out.push('\n');
     }
     if !discovery.domains.is_empty() {
         let _ = writeln!(out, "### Email domains\n\n| Domain | Company | Evidence |\n|---|---|---|");
         for d in &discovery.domains {
-            let _ = writeln!(out, "| `{}` | {} | {} |", d.domain, name(&d.company_id), d.evidence);
+            let _ = writeln!(out, "| {} | {} | {} |", code(&d.domain), cell(&name(&d.company_id)), d.evidence);
         }
         out.push('\n');
     }
@@ -1050,7 +1152,7 @@ pub fn markdown(discovery: &Discovery, catalog: &CompanyCatalog, applied: Option
             let (link, evidence) = a.evidence.split_once(": ").unwrap_or((&a.login, &a.evidence));
             let since = a.valid_from.as_deref().unwrap_or("all activity");
             let activity = activity_cell(&a.first_activity, &a.last_activity);
-            let _ = writeln!(out, "| {link} | {} | {since} | {activity} | {evidence} |", name(&a.company_id));
+            let _ = writeln!(out, "| {link} | {} | {since} | {activity} | {evidence} |", cell(&name(&a.company_id)));
         }
         out.push('\n');
     }
@@ -1061,9 +1163,10 @@ pub fn markdown(discovery: &Discovery, catalog: &CompanyCatalog, applied: Option
         );
         for c in &discovery.changes {
             let (link, evidence) = c.evidence.split_once(": ").unwrap_or((&c.login, &c.evidence));
-            let to = if c.to.is_empty() { "unknown (left)".to_string() } else { name(&c.to) };
+            let to = if c.to.is_empty() { "unknown (left)".to_string() } else { cell(&name(&c.to)) };
             let activity = activity_cell(&c.first_activity, &c.last_activity);
-            let _ = writeln!(out, "| {link} | {} | {to} | {} | {activity} | {evidence} |", name(&c.from), c.date);
+            let _ =
+                writeln!(out, "| {link} | {} | {to} | {} | {activity} | {evidence} |", cell(&name(&c.from)), c.date);
         }
         out.push('\n');
     }
@@ -1077,7 +1180,7 @@ pub fn markdown(discovery: &Discovery, catalog: &CompanyCatalog, applied: Option
             let _ = writeln!(
                 out,
                 "| {link} | {} | {} | {} | {evidence} |",
-                name(&p.company_id),
+                cell(&name(&p.company_id)),
                 p.valid_from,
                 p.valid_until
             );
@@ -1091,7 +1194,7 @@ pub fn markdown(discovery: &Discovery, catalog: &CompanyCatalog, applied: Option
         );
         for c in &discovery.current_starts {
             let (link, evidence) = c.evidence.split_once(": ").unwrap_or((&c.login, &c.evidence));
-            let _ = writeln!(out, "| {link} | {} | {} | {evidence} |", name(&c.company_id), c.valid_from);
+            let _ = writeln!(out, "| {link} | {} | {} | {evidence} |", cell(&name(&c.company_id)), c.valid_from);
         }
         out.push('\n');
     }

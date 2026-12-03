@@ -61,14 +61,18 @@ impl Response {
     }
 
     /// Like `check`, but errors on the field named `optional` are tolerated: GraphQL
-    /// nulls that field and returns the rest of the data. Returns how many were skipped.
+    /// nulls that field and returns the rest of the data. Returns how many errors on
+    /// `optional` were skipped.
     pub fn check_except(&self, allow_not_found: bool, optional: &str) -> Result<usize> {
         let mut skipped = 0;
         let mut fatal = Vec::new();
         for error in &self.errors {
             let field = error["path"].as_array().and_then(|p| p.last()).and_then(Value::as_str).unwrap_or("");
-            if (allow_not_found && error["type"] == "NOT_FOUND") || (!optional.is_empty() && field == optional) {
+            if !optional.is_empty() && field == optional {
                 skipped += 1;
+                continue;
+            }
+            if allow_not_found && error["type"] == "NOT_FOUND" {
                 continue;
             }
             let message = error["message"].as_str().unwrap_or("unknown error");
@@ -137,6 +141,13 @@ impl GitHub {
     }
 
     pub fn query(&mut self, query: &str, variables: Value) -> Result<Response> {
+        // Pause before the next request when the previous response left the quota nearly
+        // exhausted, so a valid response is never discarded if waiting exceeds the budget.
+        if self.remaining.is_some_and(|r| r < LOW_REMAINING) {
+            let delay = reset_delay(self.reset_at);
+            self.wait(delay, "rate limit nearly exhausted")?;
+            self.remaining = None;
+        }
         let body = json!({ "query": query, "variables": variables });
         let (mut transient, mut secondary) = (0u32, 0u32);
         loop {
@@ -150,6 +161,9 @@ impl GitHub {
             let (status, headers, text) = match result {
                 Ok(value) => value,
                 Err(error) => {
+                    if error.is_timeout() {
+                        self.server_errors += 1;
+                    }
                     if transient >= MAX_TRANSIENT_RETRIES {
                         return Err(anyhow!(error).context("GitHub GraphQL request failed"));
                     }
@@ -197,7 +211,8 @@ impl GitHub {
                 bail!("GitHub rejected the token (HTTP 401); check PULSE_GITHUB_TOKEN or GITHUB_TOKEN");
             }
             if !(200..300).contains(&status) {
-                bail!("GitHub GraphQL returned HTTP {status}: {}", &text[..text.len().min(500)]);
+                let snippet = &text[..text.floor_char_boundary(text.len().min(500))];
+                bail!("GitHub GraphQL returned HTTP {status}: {snippet}");
             }
 
             let payload: Value = serde_json::from_str(&text).context("GitHub GraphQL returned invalid JSON")?;
@@ -226,11 +241,6 @@ impl GitHub {
             } else if header_remaining.is_some() {
                 self.remaining = header_remaining;
                 self.reset_at = header_reset;
-            }
-            if self.remaining.is_some_and(|r| r < LOW_REMAINING) {
-                let delay = reset_delay(self.reset_at);
-                self.wait(delay, "rate limit nearly exhausted")?;
-                self.remaining = None;
             }
             return Ok(Response { data, errors });
         }
@@ -658,7 +668,7 @@ mod tests {
             ],
         };
         assert!(response.check(true).is_err());
-        assert_eq!(response.check_except(true, "organizations").unwrap(), 2);
+        assert_eq!(response.check_except(true, "organizations").unwrap(), 1);
         let account = user_account(&response.data["u0"]).unwrap();
         assert_eq!(account.organizations, None);
         let other = Response {

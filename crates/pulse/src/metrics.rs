@@ -225,7 +225,12 @@ fn shared_participants(facts: &Facts, pr: &PullRequest) -> BTreeSet<String> {
         add_contributor(&mut participants, &commit.author_contributor_id);
         for trailer in facts.commit_trailers(commit) {
             if trailer.is_ai || facts.kind(&trailer.resolved) == "AI" {
-                add_ai(&mut participants, facts.label(&trailer.resolved).unwrap_or(&trailer.person));
+                let name = if trailer.is_ai && !trailer.person.is_empty() {
+                    trailer.person.as_str()
+                } else {
+                    facts.label(&trailer.resolved).unwrap_or(&trailer.person)
+                };
+                add_ai(&mut participants, name);
             } else if trailer.role == TrailerRole::CoAuthoredBy && !trailer.resolved.is_empty() {
                 add_contributor(&mut participants, &trailer.resolved);
             }

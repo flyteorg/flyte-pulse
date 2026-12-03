@@ -89,14 +89,21 @@ struct Manifest {
     rows: BTreeMap<String, usize>,
 }
 
+/// Sanitize one path segment so it stays inside its parent directory.
+fn safe_segment(value: &str) -> String {
+    let cleaned = value.replace(['/', '\\', ':', '\0'], "_");
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." { "_invalid".to_string() } else { cleaned }
+}
+
 /// File name for a repository's partition: `<owner>/<name>.jsonl`.
 fn partition_names(state: &State) -> BTreeMap<String, PathBuf> {
     state
         .repositories
         .iter()
         .map(|r| {
-            let safe = |s: &str| s.replace(['/', '\\', ':'], "_");
-            (r.repository_id.clone(), PathBuf::from(safe(&r.owner)).join(format!("{}.jsonl", safe(&r.name))))
+            let owner = safe_segment(&r.owner).to_lowercase();
+            let name = safe_segment(&r.name).to_lowercase();
+            (r.repository_id.clone(), PathBuf::from(owner).join(format!("{name}.jsonl")))
         })
         .collect()
 }
@@ -127,7 +134,7 @@ fn write_partitioned<'a, T: Serialize + 'a>(
         let file = partitions
             .get(id)
             .cloned()
-            .unwrap_or_else(|| PathBuf::from("_other").join(format!("{}.jsonl", id.replace(['/', '\\', ':'], "_"))));
+            .unwrap_or_else(|| PathBuf::from("_other").join(format!("{}.jsonl", safe_segment(id))));
         grouped.entry(file).or_default().push(row);
     }
     for (file, rows) in grouped {
@@ -167,16 +174,30 @@ fn write_state_dir(path: &Path, state: &State) -> Result<()> {
     let mut manifest_json = serde_json::to_vec_pretty(&manifest)?;
     manifest_json.push(b'\n');
     std::fs::write(root.join(MANIFEST), manifest_json)?;
+    let mut backup: Option<PathBuf> = None;
     if path.exists() {
         // Only ever replace a previous state directory (or an empty one).
         let empty = path.is_dir() && std::fs::read_dir(path)?.next().is_none();
         if !path.join(MANIFEST).is_file() && !empty {
             bail!("refusing to replace {}: it is not a state directory (no {MANIFEST})", path.display());
         }
-        std::fs::remove_dir_all(path).with_context(|| format!("cannot replace {}", path.display()))?;
+        let slot = tempfile::Builder::new().prefix(".state-old-").tempdir_in(parent)?;
+        let old = slot.keep();
+        std::fs::remove_dir(&old)?;
+        std::fs::rename(path, &old).with_context(|| format!("cannot stage replacement for {}", path.display()))?;
+        backup = Some(old);
     }
     let staged = staging.keep();
-    std::fs::rename(&staged, path).with_context(|| format!("cannot write state directory {}", path.display()))?;
+    if let Err(err) = std::fs::rename(&staged, path) {
+        if let Some(old) = backup {
+            let _ = std::fs::rename(&old, path);
+        }
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(err).with_context(|| format!("cannot write state directory {}", path.display()));
+    }
+    if let Some(old) = backup {
+        let _ = std::fs::remove_dir_all(&old);
+    }
     set_readable_tree(path)?;
     Ok(())
 }

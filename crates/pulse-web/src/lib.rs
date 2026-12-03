@@ -8,6 +8,9 @@ use pulse_core::time::{day_of, parse_date};
 use pulse_core::views::Dataset;
 use wasm_bindgen::prelude::*;
 
+/// Upper bound on decompressed snapshot size in the browser (256 MiB).
+const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
+
 #[wasm_bindgen]
 pub struct Pulse {
     dataset: Dataset,
@@ -22,8 +25,12 @@ impl Pulse {
         let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
             let mut buffer = Vec::new();
             GzDecoder::new(bytes)
+                .take(MAX_SNAPSHOT_BYTES + 1)
                 .read_to_end(&mut buffer)
                 .map_err(|e| JsError::new(&format!("could not decompress the activity snapshot: {e}")))?;
+            if buffer.len() as u64 > MAX_SNAPSHOT_BYTES {
+                return Err(JsError::new("activity snapshot exceeds the maximum supported size"));
+            }
             decoded = buffer;
             decoded.as_slice()
         } else {

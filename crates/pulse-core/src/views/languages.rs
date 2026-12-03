@@ -42,8 +42,9 @@ pub(crate) fn language_rows<'a>(parts: impl IntoIterator<Item = (&'a [Language],
             other += value;
         }
     }
-    if other > 0.0 {
-        out.push(json!({"name": "Other", "color": "", "share": share(other)}));
+    let other_share = share(other);
+    if other_share > 0.0 {
+        out.push(json!({"name": "Other", "color": "", "share": other_share}));
     }
     out
 }
@@ -76,5 +77,11 @@ mod tests {
         assert_eq!(rows[0]["name"], "Rust");
         assert_eq!(rows[0]["share"], 0.5);
         assert!(language_rows([(big.as_slice(), 0.0)]).is_empty());
+
+        // Tail languages below rounding resolution do not emit a zero-share "Other" row.
+        let tiny = vec![language("Go", 100_000), language("Shell", 1)];
+        let rows = language_rows([by_size(&tiny)]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "Go");
     }
 }

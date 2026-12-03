@@ -87,11 +87,11 @@ trailer for AI help, and never tagging people with `@` in GitHub text, are in
 - **The GraphQL API is used only for what Git cannot provide:** pull request
   metadata with each PR's submitted reviews (about one point per 100 PRs; the first
   50 reviews come with the PR, and a longer review list costs one more request per
-  100 reviews), batched lookups of commit emails without a known account, a 90-day
-  public profile refresh, and each repository's language breakdown (one point per
-  repository per sync). Commit author and committer emails are kept only as a
-  truncated SHA-256 and the domain; commit messages are stored as written, including
-  trailer addresses such as `Signed-off-by`.
+  100 reviews), batched lookups of commit emails without a known account, a weekly
+  public profile refresh for non-bot accounts, and each repository's language
+  breakdown (one point per repository per sync). Commit author and committer emails
+  are kept only as a truncated SHA-256 and the domain; commit messages are stored as
+  written, including trailer addresses such as `Signed-off-by`.
 - When the collector starts reading a new pull request field (reviews were the
   first), the next sync reads every pull request of each repository once more and
   records that in the repository's watermark (`pr_fields_version`). It needs no new

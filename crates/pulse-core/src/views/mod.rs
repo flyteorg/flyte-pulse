@@ -362,7 +362,8 @@ impl Dataset {
             }
             ["api", "companies"] => view.companies("", &params),
             ["api", "companies", id] => {
-                let id = if *id == "unknown" { "independent" } else { id };
+                let id = fold(id);
+                let id = if id == "unknown" { "independent" } else { id.as_str() };
                 view.companies(id, &params)
             }
             ["api", "ai-usage"] => Ok(view.ai_usage(&ai::AiQuery { top_limit: Some(20), ..ai::AiQuery::default() })),
@@ -377,7 +378,6 @@ impl Dataset {
                     model: params.get_or("model", "").to_string(),
                     name: params.get_or("name", "").to_string(),
                     top_limit: Some(0),
-                    ..ai::AiQuery::default()
                 });
                 Ok(usage["identity_detail"].clone())
             }
@@ -414,7 +414,7 @@ impl Params {
     }
 
     pub fn get_or<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
-        self.0.iter().rev().find(|(k, _)| k == key).map_or(default, |(_, v)| v.as_str())
+        self.get(key).unwrap_or(default)
     }
 
     /// The repository filter: `repository` (a page path or stable ID), or the older
@@ -437,6 +437,8 @@ pub fn percent_decode(value: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
             && let Some(byte) =
                 std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
         {
@@ -560,10 +562,18 @@ mod tests {
         assert_eq!(params.get("repository_id"), Some("github.com:R_kg="));
         assert_eq!(params.get("q"), Some("a b"));
         assert_eq!(params.get("empty"), None);
+        assert_eq!(params.get_or("empty", "30"), "30");
         assert_eq!(params.get_or("days", "7"), "30");
         assert_eq!(percent_decode("github%3A123"), "github:123");
+        assert_eq!(percent_decode("%+A"), "%+A");
+        assert!(crate::snapshot::parse_sha(&"+a".repeat(20)).is_none());
         assert_eq!(normalized_ai_name("  Claude_Code!! "), "claude code");
         assert_eq!(parse_days("all"), Ok(None));
         assert_eq!(parse_days("12").unwrap_err().status, 422);
+
+        // Out-of-bounds indices fail decode validation cleanly instead of panicking.
+        let mut bad = Snapshot::default();
+        bad.pr_commits.push((0, 0));
+        assert!(Snapshot::decode(&bad.encode().unwrap()).is_err());
     }
 }

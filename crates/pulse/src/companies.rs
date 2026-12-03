@@ -72,7 +72,8 @@ pub fn normalize_company(value: &str) -> String {
 
 /// The lowercased host of a web address without `www.`, such as `union.ai`.
 pub fn url_host(url: &str) -> String {
-    let rest = url.trim().trim_start_matches("https://").trim_start_matches("http://");
+    let trimmed = url.trim();
+    let rest = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("http://")).unwrap_or(trimmed);
     rest.split(['/', '?', '#']).next().unwrap_or_default().trim_start_matches("www.").to_lowercase()
 }
 
@@ -172,6 +173,26 @@ impl CompanyCatalog {
         ranges
     }
 
+    /// All curated affiliations for `contributor_id`: the undated fallback (if any)
+    /// followed by dated periods in order.
+    pub fn curated_affiliations(&self, contributor_id: &str) -> Vec<Affiliation> {
+        let mut all = Vec::new();
+        let normalize = |a: &Affiliation| {
+            let mut row = a.clone();
+            if row.company_id.is_empty() && row.company_name.is_empty() {
+                row.company_name = "Independent".to_string();
+            }
+            row
+        };
+        if let Some(undated) = self.current.get(contributor_id) {
+            all.push(normalize(undated));
+        }
+        if let Some(periods) = self.periods.get(contributor_id) {
+            all.extend(periods.iter().map(normalize));
+        }
+        all
+    }
+
     /// The contributor's current affiliation as shown on profile pages.
     pub fn current_affiliation(&self, contributor: &Contributor, day: &str) -> Affiliation {
         let profile = contributor.profile_company.trim();
@@ -188,8 +209,13 @@ impl CompanyCatalog {
         };
         if let Some(period) = self.effective(&contributor.id, day) {
             let conflict = !matched.is_empty() && matched != period.company_id;
+            let company_name = if period.company_id.is_empty() {
+                "Independent".to_string()
+            } else {
+                self.company_name(&period.company_id)
+            };
             result = Affiliation {
-                company_name: self.company_name(&period.company_id),
+                company_name,
                 website_url: self.website(&period.company_id),
                 observed_at: result.observed_at,
                 conflict,

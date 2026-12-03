@@ -169,7 +169,7 @@ function highlightCards(data) {
       label: "Most used AI model",
       subject: model
         ? aiContributorLink(model.provider_key, model.provider, "", model.provider, modelName)
-        : data.ai_status === "error"
+        : data.ai_status === "loaded" || data.ai_status === "error"
           ? "—"
           : PulseLoading.indicator("Loading…", true),
       value: model
@@ -373,7 +373,7 @@ export function mountOverview(root) {
     currentData = data;
     if (repository.options.length === 1) {
       for (const item of data.repositories) repository.add(new Option(item.name, item.id));
-      repository.value = selection.get("repository") || "";
+      repository.value = data.filters?.repository || selection.get("repository") || "";
     }
     $("overview-body").innerHTML = overviewBody(data);
     showContributors();
