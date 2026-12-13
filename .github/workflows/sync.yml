@@ -92,7 +92,7 @@ jobs:
         id: versions
         # The CLI must match the wasm-bindgen crate, which Dependabot updates.
         run: echo "wasm_bindgen=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: wasm-bindgen@${{ steps.versions.outputs.wasm_bindgen }}
       - name: Install wasm-opt
