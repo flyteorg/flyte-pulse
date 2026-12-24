@@ -272,6 +272,9 @@ affiliations:
 - username: diranged
   companies:
   - company: nextdoor
+- username: dkellner
+  companies:
+  - company: aleph-alpha
 - username: Dlougach
   companies:
   - company: equilibre-technologies
@@ -680,6 +683,9 @@ affiliations:
 - username: rubenbarragan
   companies:
   - company: dropbox
+- username: Ryan-UnionAI
+  companies:
+  - company: union
 - username: salotz
   companies:
   - company: examol
